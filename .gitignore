@@ -1,0 +1,19 @@
+# Go
+*.exe
+*.test
+*.out
+/bin/
+/dist/
+
+# emberdb veri dosyaları (test/çalışma sırasında oluşan)
+*.emberdb
+*.wal
+/tmp/
+
+# editör
+.idea/
+.vscode/
+*.swp
+
+# Strateji/çalışma dokümanları — yerel kalır, public repoya gitmez
+docs/superpowers/
