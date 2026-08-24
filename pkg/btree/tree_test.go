@@ -180,3 +180,21 @@ func TestScanOrderedAndPersistent(t *testing.T) {
 		}
 	}
 }
+
+func TestInvariantsHoldOnSplitTree(t *testing.T) {
+	tr := newTree(t, 64) // çok küçük sayfa → 3 seviyeli ağaç, splitInternal tetiklenir
+	for i := 0; i < 80; i++ {
+		k := []byte{byte('A' + i/26), byte('a' + i%26)}
+		if err := tr.Insert(k, []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tr.checkInvariants(); err != nil {
+		t.Fatalf("invariants should hold on a freshly built tree: %v", err)
+	}
+	// Boş ağaç da geçerli olmalı.
+	empty := newTree(t, 64)
+	if err := empty.checkInvariants(); err != nil {
+		t.Fatalf("empty tree invariants: %v", err)
+	}
+}

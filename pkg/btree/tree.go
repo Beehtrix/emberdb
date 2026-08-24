@@ -293,3 +293,72 @@ func (t *Tree) Scan(fn func(key, value []byte) bool) error {
 	}
 	return nil
 }
+
+// checkInvariants verifies structural correctness; used by tests.
+func (t *Tree) checkInvariants() error {
+	if _, err := t.checkNode(t.rootID, nil, nil, true); err != nil {
+		return err
+	}
+	// Yaprak zinciri global sıralı mı?
+	var prev []byte
+	first := true
+	var chainErr error
+	if err := t.Scan(func(k, v []byte) bool {
+		if !first && bytes.Compare(prev, k) >= 0 {
+			chainErr = fmt.Errorf("leaf chain not ordered: %q >= %q", prev, k)
+			return false
+		}
+		prev = append([]byte(nil), k...)
+		first = false
+		return true
+	}); err != nil {
+		return err
+	}
+	return chainErr
+}
+
+// checkNode returns the depth of the subtree and validates ordering/bounds.
+// lo/hi are inherited bounds from ancestors (nil = unbounded).
+func (t *Tree) checkNode(id pager.PageID, lo, hi []byte, isRoot bool) (int, error) {
+	n, err := t.loadNode(id)
+	if err != nil {
+		return 0, err
+	}
+	for i := range n.keys {
+		if i > 0 && bytes.Compare(n.keys[i-1], n.keys[i]) >= 0 {
+			return 0, fmt.Errorf("keys not increasing in page %d", id)
+		}
+		if lo != nil && bytes.Compare(n.keys[i], lo) < 0 {
+			return 0, fmt.Errorf("key %q below lower bound %q in page %d", n.keys[i], lo, id)
+		}
+		if hi != nil && bytes.Compare(n.keys[i], hi) > 0 {
+			return 0, fmt.Errorf("key %q above upper bound %q in page %d", n.keys[i], hi, id)
+		}
+	}
+	if n.isLeaf {
+		return 1, nil
+	}
+	if len(n.children) != len(n.keys)+1 {
+		return 0, fmt.Errorf("internal page %d: %d children, %d keys", id, len(n.children), len(n.keys))
+	}
+	depth := -1
+	for i, childID := range n.children {
+		clo, chi := lo, hi
+		if i > 0 {
+			clo = n.keys[i-1]
+		}
+		if i < len(n.keys) {
+			chi = n.keys[i]
+		}
+		d, err := t.checkNode(childID, clo, chi, false)
+		if err != nil {
+			return 0, err
+		}
+		if depth == -1 {
+			depth = d
+		} else if d != depth {
+			return 0, fmt.Errorf("uneven leaf depth under page %d", id)
+		}
+	}
+	return depth + 1, nil
+}
