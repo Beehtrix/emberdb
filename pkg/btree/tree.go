@@ -347,23 +347,53 @@ func (t *Tree) del(id pager.PageID, key []byte) (bool, error) {
 	return true, t.storeNode(id, n)
 }
 
-// rebalance repairs an underfull child at parent.children[ci] by borrowing
-// from a sibling when possible, otherwise merging with one.
+// rebalance repairs an underfull child at parent.children[ci]. It merges the
+// child with a sibling when the merged node fits in a page; otherwise it
+// borrows a single entry from a sibling that can spare one. Merging never
+// produces a node larger than a page, so a delete can't overflow serialize.
 func (t *Tree) rebalance(parent *node, ci int) error {
 	childID := parent.children[ci]
 	child, err := t.loadNode(childID)
 	if err != nil {
 		return err
 	}
-	half := t.p.PageSize() / 2
+	pageSize := t.p.PageSize()
 
+	// Prefer a merge that fits within a page.
 	if ci > 0 {
 		leftID := parent.children[ci-1]
 		left, err := t.loadNode(leftID)
 		if err != nil {
 			return err
 		}
-		if left.sizeBytes() > half && spareAfterGive(left) {
+		if mergedSizeBytes(left, child, parent.keys[ci-1]) <= pageSize {
+			t.mergeInto(parent, ci-1, left, child) // child page is leaked
+			return t.storeNode(leftID, left)
+		}
+	}
+	if ci < len(parent.children)-1 {
+		rightID := parent.children[ci+1]
+		right, err := t.loadNode(rightID)
+		if err != nil {
+			return err
+		}
+		if mergedSizeBytes(child, right, parent.keys[ci]) <= pageSize {
+			t.mergeInto(parent, ci, child, right) // right page is leaked
+			return t.storeNode(childID, child)
+		}
+	}
+
+	// No merge fits: borrow one entry from a sibling that can spare it, but only
+	// when the separator moved up into the parent keeps the parent within a
+	// page. With variable-length keys the new separator can be longer than the
+	// old one, which would otherwise overflow the parent on the next store.
+	if ci > 0 {
+		leftID := parent.children[ci-1]
+		left, err := t.loadNode(leftID)
+		if err != nil {
+			return err
+		}
+		if spareAfterGive(left) && parentSizeAfterBorrowLeft(parent, left, ci) <= pageSize {
 			t.borrowFromLeft(parent, ci, left, child)
 			return t.storeMany(map[pager.PageID]*node{leftID: left, childID: child})
 		}
@@ -374,28 +404,52 @@ func (t *Tree) rebalance(parent *node, ci int) error {
 		if err != nil {
 			return err
 		}
-		if right.sizeBytes() > half && spareAfterGive(right) {
+		if spareAfterGive(right) && parentSizeAfterBorrowRight(parent, right, ci) <= pageSize {
 			t.borrowFromRight(parent, ci, child, right)
 			return t.storeMany(map[pager.PageID]*node{childID: child, rightID: right})
 		}
 	}
-	// Borrowing is not possible, so merge.
-	if ci > 0 {
-		leftID := parent.children[ci-1]
-		left, err := t.loadNode(leftID)
-		if err != nil {
-			return err
-		}
-		t.mergeInto(parent, ci-1, left, child) // left <- child, separator keys[ci-1]
-		return t.storeNode(leftID, left)       // child page is leaked
+
+	// No merge fits and no borrow can move a separator up without overflowing
+	// the parent (or every sibling holds a single oversized entry); leave the
+	// child underfull but valid rather than corrupt a page.
+	return nil
+}
+
+// mergedSizeBytes returns the serialized size the merged node would have if
+// left and right were combined. For internal nodes the parent separator sep is
+// pulled down as an extra key, so it is counted; for leaves sep is ignored.
+func mergedSizeBytes(left, right *node, sep []byte) int {
+	if left.isLeaf {
+		return left.sizeBytes() + right.sizeBytes() - headerSize
 	}
-	rightID := parent.children[ci+1]
-	right, err := t.loadNode(rightID)
-	if err != nil {
-		return err
+	return left.sizeBytes() + right.sizeBytes() - headerSize + 2 + len(sep) + 4
+}
+
+// parentSizeAfterBorrowLeft returns the parent's serialized size after the child
+// borrows one entry from its left sibling at ci-1. The borrow replaces the
+// separator parent.keys[ci-1] with left's last key, so only that key's length
+// changes; every parent key is stored as len(2)+key+child(4).
+func parentSizeAfterBorrowLeft(parent, left *node, ci int) int {
+	oldSep := parent.keys[ci-1]
+	newSep := left.keys[len(left.keys)-1]
+	return parent.sizeBytes() - len(oldSep) + len(newSep)
+}
+
+// parentSizeAfterBorrowRight returns the parent's serialized size after the
+// child borrows one entry from its right sibling at ci+1. The borrow replaces
+// the separator parent.keys[ci] with right's new first key: for an internal
+// sibling its current first key moves up; for a leaf sibling its first key moves
+// into the child and the following key becomes the separator.
+func parentSizeAfterBorrowRight(parent, right *node, ci int) int {
+	oldSep := parent.keys[ci]
+	var newSep []byte
+	if right.isLeaf {
+		newSep = right.keys[1]
+	} else {
+		newSep = right.keys[0]
 	}
-	t.mergeInto(parent, ci, child, right) // child <- right, separator keys[ci]
-	return t.storeNode(childID, child)    // right page is leaked
+	return parent.sizeBytes() - len(oldSep) + len(newSep)
 }
 
 // spareAfterGive reports whether a node can lose one entry and stay non-empty.

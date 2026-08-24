@@ -367,3 +367,64 @@ func TestOracleRandomOps(t *testing.T) {
 		}
 	}
 }
+
+func TestOracleVariableKeySizes(t *testing.T) {
+	configs := []struct {
+		name   string
+		page   int
+		maxKey int
+		maxVal int
+	}{
+		{"page64", 64, 8, 6},
+		{"page128", 128, 18, 16},
+		{"page256", 256, 40, 38},
+		{"page4096", 4096, 200, 300},
+	}
+	for _, cfg := range configs {
+		cfg := cfg
+		t.Run(cfg.name, func(t *testing.T) {
+			tr := newTree(t, cfg.page)
+			oracle := map[string]string{}
+			rng := rand.New(rand.NewSource(42))
+			randBytes := func(n int, base byte) []byte {
+				b := make([]byte, n)
+				for i := range b {
+					b[i] = base + byte(rng.Intn(26))
+				}
+				return b
+			}
+			for i := 0; i < 4000; i++ {
+				kb := randBytes(1+rng.Intn(cfg.maxKey), 'a')
+				ks := string(kb)
+				if rng.Intn(3) == 0 {
+					if _, err := tr.Delete(kb); err != nil {
+						t.Fatalf("Delete: %v", err)
+					}
+					delete(oracle, ks)
+				} else {
+					vb := randBytes(1+rng.Intn(cfg.maxVal), 'A')
+					if err := tr.Insert(kb, vb); err != nil {
+						t.Fatalf("Insert: %v", err)
+					}
+					oracle[ks] = string(vb)
+				}
+				if i%200 == 0 {
+					if err := tr.checkInvariants(); err != nil {
+						t.Fatalf("invariants at op %d: %v", i, err)
+					}
+				}
+			}
+			for ks, want := range oracle {
+				got, found, err := tr.Search([]byte(ks))
+				if err != nil || !found || string(got) != want {
+					t.Fatalf("Search %q: found=%v err=%v got=%q want=%q", ks, found, err, got, want)
+				}
+			}
+			var count int
+			tr.Scan(func(k, v []byte) bool { count++; return true })
+			if count != len(oracle) {
+				t.Fatalf("scan has %d keys, oracle has %d", count, len(oracle))
+			}
+		})
+	}
+}
