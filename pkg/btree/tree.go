@@ -126,32 +126,134 @@ func (t *Tree) maxEntryBytes() int {
 	return (t.p.PageSize() - headerSize) / 3
 }
 
-// Insert adds or updates key→value. This version errors on overflow;
-// Task 4 replaces it with real splitting.
+// Insert adds or updates key→value, splitting nodes as needed.
 func (t *Tree) Insert(key, value []byte) error {
 	if 2+len(key)+2+len(value) > t.maxEntryBytes() {
 		return fmt.Errorf("entry too large: %d bytes (max %d)", 2+len(key)+2+len(value), t.maxEntryBytes())
 	}
-	n, err := t.loadNode(t.rootID)
+	split, sepKey, rightID, err := t.insert(t.rootID, key, value)
 	if err != nil {
 		return err
 	}
-	if !n.isLeaf {
-		return fmt.Errorf("multi-level insert not implemented until Task 4")
+	if split {
+		newRoot := &node{
+			isLeaf:   false,
+			keys:     [][]byte{sepKey},
+			children: []pager.PageID{t.rootID, rightID},
+		}
+		newRootID, err := t.p.AllocatePage()
+		if err != nil {
+			return err
+		}
+		if err := t.storeNode(newRootID, newRoot); err != nil {
+			return err
+		}
+		t.rootID = newRootID
+		return t.writeMeta()
 	}
-	i := leafSearch(n, key)
-	if i < len(n.keys) && bytes.Equal(n.keys[i], key) {
-		n.values[i] = value
-	} else {
-		n.keys = append(n.keys, nil)
-		copy(n.keys[i+1:], n.keys[i:])
-		n.keys[i] = append([]byte(nil), key...)
-		n.values = append(n.values, nil)
-		copy(n.values[i+1:], n.values[i:])
-		n.values[i] = append([]byte(nil), value...)
+	return nil
+}
+
+// insert descends to the correct leaf, inserts, and splits on the way back up.
+// When a node splits it returns the separator key and the new right page id.
+func (t *Tree) insert(id pager.PageID, key, value []byte) (bool, []byte, pager.PageID, error) {
+	n, err := t.loadNode(id)
+	if err != nil {
+		return false, nil, 0, err
 	}
-	if n.sizeBytes() > t.p.PageSize() {
-		return fmt.Errorf("leaf full: splitting not implemented until Task 4")
+
+	if n.isLeaf {
+		i := leafSearch(n, key)
+		if i < len(n.keys) && bytes.Equal(n.keys[i], key) {
+			n.values[i] = append([]byte(nil), value...)
+		} else {
+			n.keys = insertBytesAt(n.keys, i, key)
+			n.values = insertBytesAt(n.values, i, value)
+		}
+		if n.sizeBytes() <= t.p.PageSize() {
+			return false, nil, 0, t.storeNode(id, n)
+		}
+		return t.splitLeaf(id, n)
 	}
-	return t.storeNode(t.rootID, n)
+
+	ci := childIndex(n, key)
+	split, sepKey, rightID, err := t.insert(n.children[ci], key, value)
+	if err != nil {
+		return false, nil, 0, err
+	}
+	if !split {
+		return false, nil, 0, nil
+	}
+	// Ayracı ve yeni sağ çocuğu bu iç düğüme yerleştir.
+	n.keys = insertBytesAt(n.keys, ci, sepKey)
+	n.children = insertChildAt(n.children, ci+1, rightID)
+	if n.sizeBytes() <= t.p.PageSize() {
+		return false, nil, 0, t.storeNode(id, n)
+	}
+	return t.splitInternal(id, n)
+}
+
+// splitLeaf splits an overfull leaf into [id | newRight] and returns the
+// separator (first key of the right leaf).
+func (t *Tree) splitLeaf(id pager.PageID, n *node) (bool, []byte, pager.PageID, error) {
+	mid := len(n.keys) / 2
+	right := &node{
+		isLeaf:   true,
+		keys:     append([][]byte(nil), n.keys[mid:]...),
+		values:   append([][]byte(nil), n.values[mid:]...),
+		nextLeaf: n.nextLeaf,
+	}
+	rightID, err := t.p.AllocatePage()
+	if err != nil {
+		return false, nil, 0, err
+	}
+	n.keys = n.keys[:mid]
+	n.values = n.values[:mid]
+	n.nextLeaf = rightID
+	if err := t.storeNode(id, n); err != nil {
+		return false, nil, 0, err
+	}
+	if err := t.storeNode(rightID, right); err != nil {
+		return false, nil, 0, err
+	}
+	sep := append([]byte(nil), right.keys[0]...)
+	return true, sep, rightID, nil
+}
+
+// splitInternal splits an overfull internal node, promoting the middle key.
+func (t *Tree) splitInternal(id pager.PageID, n *node) (bool, []byte, pager.PageID, error) {
+	mid := len(n.keys) / 2
+	sep := append([]byte(nil), n.keys[mid]...)
+	right := &node{
+		isLeaf:   false,
+		keys:     append([][]byte(nil), n.keys[mid+1:]...),
+		children: append([]pager.PageID(nil), n.children[mid+1:]...),
+	}
+	rightID, err := t.p.AllocatePage()
+	if err != nil {
+		return false, nil, 0, err
+	}
+	n.keys = n.keys[:mid]
+	n.children = n.children[:mid+1]
+	if err := t.storeNode(id, n); err != nil {
+		return false, nil, 0, err
+	}
+	if err := t.storeNode(rightID, right); err != nil {
+		return false, nil, 0, err
+	}
+	return true, sep, rightID, nil
+}
+
+func insertBytesAt(s [][]byte, i int, v []byte) [][]byte {
+	s = append(s, nil)
+	copy(s[i+1:], s[i:])
+	s[i] = append([]byte(nil), v...)
+	return s
+}
+
+func insertChildAt(s []pager.PageID, i int, v pager.PageID) []pager.PageID {
+	s = append(s, 0)
+	copy(s[i+1:], s[i:])
+	s[i] = v
+	return s
 }

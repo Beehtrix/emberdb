@@ -50,3 +50,25 @@ func TestInsertUpdatesValue(t *testing.T) {
 		t.Fatalf("got %q, want v2", got)
 	}
 }
+
+func TestLeafSplitAndSearch(t *testing.T) {
+	tr := newTree(t, 128) // küçük sayfa → split kolayca tetiklenir
+	keys := []string{"01", "02", "03", "04", "05", "06", "07", "08", "09", "10",
+		"11", "12", "13", "14", "15", "16", "17", "18", "19", "20"}
+	for _, k := range keys {
+		if err := tr.Insert([]byte(k), []byte("v"+k)); err != nil {
+			t.Fatalf("Insert %s: %v", k, err)
+		}
+	}
+	for _, k := range keys {
+		got, found, err := tr.Search([]byte(k))
+		if err != nil || !found || string(got) != "v"+k {
+			t.Fatalf("Search %s = (%q,%v,%v)", k, got, found, err)
+		}
+	}
+	// Kök artık yaprak olmamalı (ağaç büyüdü).
+	root, _ := tr.loadNode(tr.rootID)
+	if root.isLeaf {
+		t.Fatal("root should have grown into an internal node")
+	}
+}
