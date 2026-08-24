@@ -5,15 +5,17 @@
 /bin/
 /dist/
 
-# emberdb veri dosyaları (test/çalışma sırasında oluşan)
+# emberdb data files created during tests and local runs
+*.db
 *.emberdb
 *.wal
 /tmp/
 
-# editör
+# editors
 .idea/
 .vscode/
 *.swp
 
-# Strateji/çalışma dokümanları — yerel kalır, public repoya gitmez
+# local working notes, not part of the project
 docs/superpowers/
+.superpowers/
