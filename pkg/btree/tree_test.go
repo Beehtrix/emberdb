@@ -72,3 +72,68 @@ func TestLeafSplitAndSearch(t *testing.T) {
 		t.Fatal("root should have grown into an internal node")
 	}
 }
+
+func TestMultiLevelSplitAndLeafChain(t *testing.T) {
+	tr := newTree(t, 64) // çok küçük sayfa → 3 seviyeli ağaç, splitInternal tetiklenir
+	const n = 100
+	key := func(i int) []byte {
+		return []byte{'0' + byte(i/100), '0' + byte((i/10)%10), '0' + byte(i%10)}
+	}
+	for i := 0; i < n; i++ {
+		if err := tr.Insert(key(i), []byte("v")); err != nil {
+			t.Fatalf("Insert %d: %v", i, err)
+		}
+	}
+	// splitInternal gerçekten çalıştı mı: kök iç düğüm VE kökün ilk çocuğu da iç düğüm (≥3 seviye).
+	root, err := tr.loadNode(tr.rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.isLeaf {
+		t.Fatal("root should be internal after 100 inserts on a 64B page")
+	}
+	firstChild, err := tr.loadNode(root.children[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstChild.isLeaf {
+		t.Fatal("tree should be >= 3 levels (root child also internal) — splitInternal not exercised")
+	}
+	// Tüm anahtarlar bulunabilmeli.
+	for i := 0; i < n; i++ {
+		if _, found, err := tr.Search(key(i)); err != nil || !found {
+			t.Fatalf("Search %d: found=%v err=%v", i, found, err)
+		}
+	}
+	// nextLeaf zinciri: en soldaki yaprağa in, zinciri yürü — sıralı ve tam olmalı.
+	id := tr.rootID
+	for {
+		nd, err := tr.loadNode(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nd.isLeaf {
+			break
+		}
+		id = nd.children[0]
+	}
+	var chainCount int
+	var prev []byte
+	for id != 0 {
+		nd, err := tr.loadNode(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range nd.keys {
+			if prev != nil && string(prev) >= string(k) {
+				t.Fatalf("leaf chain not ordered: %q >= %q", prev, k)
+			}
+			prev = append([]byte(nil), k...)
+			chainCount++
+		}
+		id = nd.nextLeaf
+	}
+	if chainCount != n {
+		t.Fatalf("leaf chain has %d keys, want %d", chainCount, n)
+	}
+}
