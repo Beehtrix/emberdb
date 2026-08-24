@@ -1,6 +1,7 @@
 package btree
 
 import (
+	"math/rand"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -320,5 +321,49 @@ func TestDeleteDescendingRebalancesLeftSiblings(t *testing.T) {
 	tr.Scan(func(k, v []byte) bool { count++; return true })
 	if count != 0 {
 		t.Fatalf("expected empty tree, scanned %d keys", count)
+	}
+}
+
+func TestOracleRandomOps(t *testing.T) {
+	tr := newTree(t, 64) // çok küçük sayfa → splitInternal + internal borrow/merge yoğun çalışır
+	oracle := map[string]string{}
+	rng := rand.New(rand.NewSource(1)) // sabit seed → tekrarlanabilir
+
+	for i := 0; i < 5000; i++ {
+		k := []byte{byte('0' + rng.Intn(10)), byte('0' + rng.Intn(10))}
+		ks := string(k)
+		if rng.Intn(3) == 0 {
+			if _, err := tr.Delete(k); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+			delete(oracle, ks)
+		} else {
+			v := []byte("v" + ks + "_" + string(rune('a'+rng.Intn(26))))
+			if err := tr.Insert(k, v); err != nil {
+				t.Fatalf("Insert: %v", err)
+			}
+			oracle[ks] = string(v)
+		}
+		if i%250 == 0 {
+			if err := tr.checkInvariants(); err != nil {
+				t.Fatalf("invariants broken at op %d: %v", i, err)
+			}
+		}
+	}
+	for ks, want := range oracle {
+		got, found, err := tr.Search([]byte(ks))
+		if err != nil || !found || string(got) != want {
+			t.Fatalf("Search %s = (%q,%v,%v), want %s", ks, got, found, err, want)
+		}
+	}
+	var scanned []string
+	tr.Scan(func(k, v []byte) bool { scanned = append(scanned, string(k)); return true })
+	if len(scanned) != len(oracle) {
+		t.Fatalf("scan has %d keys, oracle has %d", len(scanned), len(oracle))
+	}
+	for i := 1; i < len(scanned); i++ {
+		if scanned[i-1] >= scanned[i] {
+			t.Fatalf("scan not strictly ordered at %d: %s >= %s", i, scanned[i-1], scanned[i])
+		}
 	}
 }
