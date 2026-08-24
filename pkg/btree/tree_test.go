@@ -99,7 +99,7 @@ func TestMultiLevelSplitAndLeafChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	if firstChild.isLeaf {
-		t.Fatal("tree should be >= 3 levels (root child also internal) — splitInternal not exercised")
+		t.Fatal("tree should be >= 3 levels (root child also internal): splitInternal not exercised")
 	}
 	// Every key must be findable.
 	for i := 0; i < n; i++ {
