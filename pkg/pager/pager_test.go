@@ -81,7 +81,7 @@ func TestWrongPageSizeOnReopen(t *testing.T) {
 	p, _ := Open(path, 256)
 	p.AllocatePage()
 	p.Close()
-	// Farklı sayfa boyutuyla açınca dosya boyutu bölünemez → hata beklenir.
+	// Opening with a different page size leaves the file length non-divisible, so an error is expected.
 	if _, err := Open(path, 300); err == nil {
 		os.Remove(path)
 		t.Fatal("expected error opening with mismatched page size")

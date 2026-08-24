@@ -54,7 +54,7 @@ func TestInsertUpdatesValue(t *testing.T) {
 }
 
 func TestLeafSplitAndSearch(t *testing.T) {
-	tr := newTree(t, 128) // küçük sayfa → split kolayca tetiklenir
+	tr := newTree(t, 128) // small page makes a split easy to trigger
 	keys := []string{"01", "02", "03", "04", "05", "06", "07", "08", "09", "10",
 		"11", "12", "13", "14", "15", "16", "17", "18", "19", "20"}
 	for _, k := range keys {
@@ -68,7 +68,7 @@ func TestLeafSplitAndSearch(t *testing.T) {
 			t.Fatalf("Search %s = (%q,%v,%v)", k, got, found, err)
 		}
 	}
-	// Kök artık yaprak olmamalı (ağaç büyüdü).
+	// The root should no longer be a leaf (the tree has grown).
 	root, _ := tr.loadNode(tr.rootID)
 	if root.isLeaf {
 		t.Fatal("root should have grown into an internal node")
@@ -76,7 +76,7 @@ func TestLeafSplitAndSearch(t *testing.T) {
 }
 
 func TestMultiLevelSplitAndLeafChain(t *testing.T) {
-	tr := newTree(t, 64) // çok küçük sayfa → 3 seviyeli ağaç, splitInternal tetiklenir
+	tr := newTree(t, 64) // tiny page -> 3-level tree, exercises splitInternal
 	const n = 100
 	key := func(i int) []byte {
 		return []byte{'0' + byte(i/100), '0' + byte((i/10)%10), '0' + byte(i%10)}
@@ -86,7 +86,7 @@ func TestMultiLevelSplitAndLeafChain(t *testing.T) {
 			t.Fatalf("Insert %d: %v", i, err)
 		}
 	}
-	// splitInternal gerçekten çalıştı mı: kök iç düğüm VE kökün ilk çocuğu da iç düğüm (≥3 seviye).
+	// Did splitInternal actually run: root internal AND root's first child also internal (>=3 levels).
 	root, err := tr.loadNode(tr.rootID)
 	if err != nil {
 		t.Fatal(err)
@@ -101,13 +101,13 @@ func TestMultiLevelSplitAndLeafChain(t *testing.T) {
 	if firstChild.isLeaf {
 		t.Fatal("tree should be >= 3 levels (root child also internal) — splitInternal not exercised")
 	}
-	// Tüm anahtarlar bulunabilmeli.
+	// Every key must be findable.
 	for i := 0; i < n; i++ {
 		if _, found, err := tr.Search(key(i)); err != nil || !found {
 			t.Fatalf("Search %d: found=%v err=%v", i, found, err)
 		}
 	}
-	// nextLeaf zinciri: en soldaki yaprağa in, zinciri yürü — sıralı ve tam olmalı.
+	// nextLeaf chain: descend to the leftmost leaf and walk it -- must be ordered and complete.
 	id := tr.rootID
 	for {
 		nd, err := tr.loadNode(id)
@@ -156,7 +156,7 @@ func TestScanOrderedAndPersistent(t *testing.T) {
 	p.Sync()
 	p.Close()
 
-	// Yeniden aç → kalıcılık.
+	// Reopen -> persistence.
 	p2, _ := pager.Open(path, 128)
 	defer p2.Close()
 	tr2, err := Open(p2)
@@ -183,7 +183,7 @@ func TestScanOrderedAndPersistent(t *testing.T) {
 }
 
 func TestInvariantsHoldOnSplitTree(t *testing.T) {
-	tr := newTree(t, 64) // çok küçük sayfa → 3 seviyeli ağaç, splitInternal tetiklenir
+	tr := newTree(t, 64) // tiny page -> 3-level tree, exercises splitInternal
 	for i := 0; i < 80; i++ {
 		k := []byte{byte('A' + i/26), byte('a' + i%26)}
 		if err := tr.Insert(k, []byte("v")); err != nil {
@@ -193,7 +193,7 @@ func TestInvariantsHoldOnSplitTree(t *testing.T) {
 	if err := tr.checkInvariants(); err != nil {
 		t.Fatalf("invariants should hold on a freshly built tree: %v", err)
 	}
-	// Boş ağaç da geçerli olmalı.
+	// An empty tree must also be valid.
 	empty := newTree(t, 64)
 	if err := empty.checkInvariants(); err != nil {
 		t.Fatalf("empty tree invariants: %v", err)
@@ -202,7 +202,7 @@ func TestInvariantsHoldOnSplitTree(t *testing.T) {
 
 func TestInvariantsCatchBoundaryViolation(t *testing.T) {
 	tr := newTree(t, 64)
-	// 2 seviyeli ağaç: kök iç düğüm, çocuklar yaprak.
+	// 2-level tree: internal root with leaf children.
 	for i := 0; i < 20; i++ {
 		k := []byte{byte('a' + i/10), byte('0' + i%10)}
 		if err := tr.Insert(k, []byte("v")); err != nil {
@@ -232,8 +232,8 @@ func TestInvariantsCatchBoundaryViolation(t *testing.T) {
 	if len(right.keys) == 0 || string(right.keys[0]) != string(sep) {
 		t.Fatalf("test setup: right child's first key %q != separator %q", right.keys[0], sep)
 	}
-	// Ayraç anahtarını sağdan çıkar, sola ekle: düz yaprak-zinciri sırası KORUNUR (tek kopya),
-	// ama sol çocuk artık üst sınırına (sep) EŞİT anahtar taşır → yapısal sınır ihlali.
+	// Move the separator key from the right child to the left: the flat leaf-chain order is
+	// preserved (single copy), but the left child now holds a key equal to its upper bound (sep) -> a structural bound violation.
 	right.keys = right.keys[1:]
 	right.values = right.values[1:]
 	left.keys = append(left.keys, sep)
@@ -244,7 +244,7 @@ func TestInvariantsCatchBoundaryViolation(t *testing.T) {
 	if err := tr.storeNode(rightID, right); err != nil {
 		t.Fatal(err)
 	}
-	// Yaprak-zinciri sırası hâlâ artan → (d) kontrolü kaçırır; yapısal (c) kontrolü YAKALAMALI.
+	// Flat leaf-chain order is still ascending, so check (d) misses it; the structural check (c) must catch it.
 	if err := tr.checkInvariants(); err == nil {
 		t.Fatal("checkInvariants accepted a key equal to the parent separator in the left child; upper bound must be exclusive")
 	}
@@ -271,7 +271,7 @@ func TestDeleteBasic(t *testing.T) {
 }
 
 func TestDeleteWithMergeShrinksTree(t *testing.T) {
-	tr := newTree(t, 64) // çok küçük sayfa → 3 seviyeli ağaç, internal merge tetiklenir
+	tr := newTree(t, 64) // tiny page -> 3-level tree, exercises internal merge
 	var keys []string
 	for i := 1; i <= 60; i++ {
 		keys = append(keys, string([]byte{'0' + byte(i/10), '0' + byte(i%10)}))
@@ -296,7 +296,7 @@ func TestDeleteWithMergeShrinksTree(t *testing.T) {
 }
 
 func TestDeleteDescendingRebalancesLeftSiblings(t *testing.T) {
-	tr := newTree(t, 64) // 3 seviyeli ağaç
+	tr := newTree(t, 64) // 3-level tree
 	var keys []string
 	for i := 1; i <= 60; i++ {
 		keys = append(keys, string([]byte{'0' + byte(i/10), '0' + byte(i%10)}))
@@ -306,7 +306,7 @@ func TestDeleteDescendingRebalancesLeftSiblings(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// AZALAN sırada sil → underflow hep sağ kenarda → borrowFromLeft + merge-left tetiklenir.
+	// Delete in DESCENDING order -> underflow is always at the right edge -> exercises borrowFromLeft + merge-left.
 	for i := len(keys) - 1; i >= 0; i-- {
 		k := keys[i]
 		existed, err := tr.Delete([]byte(k))
@@ -325,9 +325,9 @@ func TestDeleteDescendingRebalancesLeftSiblings(t *testing.T) {
 }
 
 func TestOracleRandomOps(t *testing.T) {
-	tr := newTree(t, 64) // çok küçük sayfa → splitInternal + internal borrow/merge yoğun çalışır
+	tr := newTree(t, 64) // tiny page -> heavy splitInternal + internal borrow/merge
 	oracle := map[string]string{}
-	rng := rand.New(rand.NewSource(1)) // sabit seed → tekrarlanabilir
+	rng := rand.New(rand.NewSource(1)) // fixed seed for reproducibility
 
 	for i := 0; i < 5000; i++ {
 		k := []byte{byte('0' + rng.Intn(10)), byte('0' + rng.Intn(10))}

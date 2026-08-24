@@ -95,7 +95,7 @@ func leafSearch(n *node, key []byte) int {
 
 // childIndex returns which child of an internal node to descend into for key.
 func childIndex(n *node, key []byte) int {
-	// first separator strictly greater than key → its left child
+	// first separator strictly greater than key -> its left child
 	i := sort.Search(len(n.keys), func(i int) bool {
 		return bytes.Compare(n.keys[i], key) > 0
 	})
@@ -126,7 +126,7 @@ func (t *Tree) maxEntryBytes() int {
 	return (t.p.PageSize() - headerSize) / 3
 }
 
-// Insert adds or updates key→value, splitting nodes as needed.
+// Insert adds or updates key->value, splitting nodes as needed.
 func (t *Tree) Insert(key, value []byte) error {
 	if 2+len(key)+2+len(value) > t.maxEntryBytes() {
 		return fmt.Errorf("entry too large: %d bytes (max %d)", 2+len(key)+2+len(value), t.maxEntryBytes())
@@ -184,7 +184,7 @@ func (t *Tree) insert(id pager.PageID, key, value []byte) (bool, []byte, pager.P
 	if !split {
 		return false, nil, 0, nil
 	}
-	// Ayracı ve yeni sağ çocuğu bu iç düğüme yerleştir.
+	// Place the separator and the new right child into this internal node.
 	n.keys = insertBytesAt(n.keys, ci, sepKey)
 	n.children = insertChildAt(n.children, ci+1, rightID)
 	if n.sizeBytes() <= t.p.PageSize() {
@@ -300,13 +300,13 @@ func (t *Tree) Delete(key []byte) (bool, error) {
 	if err != nil || !existed {
 		return existed, err
 	}
-	// Kök tek çocuklu iç düğüme düştüyse ağacı kısalt.
+	// If the root is now an internal node with a single child, shrink the tree.
 	root, err := t.loadNode(t.rootID)
 	if err != nil {
 		return true, err
 	}
 	if !root.isLeaf && len(root.keys) == 0 {
-		t.rootID = root.children[0] // eski kök sayfası sızar (serbest liste yok — Faz 1)
+		t.rootID = root.children[0] // old root page is leaked (no free list in phase 1)
 		if err := t.writeMeta(); err != nil {
 			return true, err
 		}
@@ -339,7 +339,7 @@ func (t *Tree) del(id pager.PageID, key []byte) (bool, error) {
 		return true, err
 	}
 	if child.sizeBytes() >= t.p.PageSize()/2 {
-		return true, nil // underflow yok
+		return true, nil // no underflow
 	}
 	if err := t.rebalance(n, ci); err != nil {
 		return true, err
@@ -379,23 +379,23 @@ func (t *Tree) rebalance(parent *node, ci int) error {
 			return t.storeMany(map[pager.PageID]*node{childID: child, rightID: right})
 		}
 	}
-	// Ödünç mümkün değil → birleştir.
+	// Borrowing is not possible, so merge.
 	if ci > 0 {
 		leftID := parent.children[ci-1]
 		left, err := t.loadNode(leftID)
 		if err != nil {
 			return err
 		}
-		t.mergeInto(parent, ci-1, left, child) // left <- child, ayraç keys[ci-1]
-		return t.storeNode(leftID, left)       // child sayfası sızar
+		t.mergeInto(parent, ci-1, left, child) // left <- child, separator keys[ci-1]
+		return t.storeNode(leftID, left)       // child page is leaked
 	}
 	rightID := parent.children[ci+1]
 	right, err := t.loadNode(rightID)
 	if err != nil {
 		return err
 	}
-	t.mergeInto(parent, ci, child, right) // child <- right, ayraç keys[ci]
-	return t.storeNode(childID, child)    // right sayfası sızar
+	t.mergeInto(parent, ci, child, right) // child <- right, separator keys[ci]
+	return t.storeNode(childID, child)    // right page is leaked
 }
 
 // spareAfterGive reports whether a node can lose one entry and stay non-empty.
@@ -471,7 +471,7 @@ func (t *Tree) checkInvariants() error {
 	if _, err := t.checkNode(t.rootID, nil, nil, true); err != nil {
 		return err
 	}
-	// Yaprak zinciri global sıralı mı?
+	// Is the leaf chain globally ordered?
 	var prev []byte
 	first := true
 	var chainErr error
@@ -504,8 +504,8 @@ func (t *Tree) checkNode(id pager.PageID, lo, hi []byte, isRoot bool) (int, erro
 			return 0, fmt.Errorf("key %q below lower bound %q in page %d", n.keys[i], lo, id)
 		}
 		if hi != nil && bytes.Compare(n.keys[i], hi) >= 0 {
-			// üst sınır DIŞLAYICI: sol çocuğun anahtarları ayraçtan (hi) kesin küçük olmalı;
-			// hi'ye eşit anahtar sağ kardeşe aittir (B+tree: sep = sağ yaprağın ilk anahtarı).
+			// upper bound is EXCLUSIVE: a left child's keys must be strictly below the separator (hi);
+			// a key equal to hi belongs to the right sibling (B+tree: sep = right leaf's first key).
 			return 0, fmt.Errorf("key %q at or above upper bound %q in page %d", n.keys[i], hi, id)
 		}
 	}
