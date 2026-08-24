@@ -331,8 +331,10 @@ func (t *Tree) checkNode(id pager.PageID, lo, hi []byte, isRoot bool) (int, erro
 		if lo != nil && bytes.Compare(n.keys[i], lo) < 0 {
 			return 0, fmt.Errorf("key %q below lower bound %q in page %d", n.keys[i], lo, id)
 		}
-		if hi != nil && bytes.Compare(n.keys[i], hi) > 0 {
-			return 0, fmt.Errorf("key %q above upper bound %q in page %d", n.keys[i], hi, id)
+		if hi != nil && bytes.Compare(n.keys[i], hi) >= 0 {
+			// üst sınır DIŞLAYICI: sol çocuğun anahtarları ayraçtan (hi) kesin küçük olmalı;
+			// hi'ye eşit anahtar sağ kardeşe aittir (B+tree: sep = sağ yaprağın ilk anahtarı).
+			return 0, fmt.Errorf("key %q at or above upper bound %q in page %d", n.keys[i], hi, id)
 		}
 	}
 	if n.isLeaf {

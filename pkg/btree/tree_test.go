@@ -198,3 +198,53 @@ func TestInvariantsHoldOnSplitTree(t *testing.T) {
 		t.Fatalf("empty tree invariants: %v", err)
 	}
 }
+
+func TestInvariantsCatchBoundaryViolation(t *testing.T) {
+	tr := newTree(t, 64)
+	// 2 seviyeli ağaç: kök iç düğüm, çocuklar yaprak.
+	for i := 0; i < 20; i++ {
+		k := []byte{byte('a' + i/10), byte('0' + i%10)}
+		if err := tr.Insert(k, []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := tr.loadNode(tr.rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.isLeaf || len(root.children) < 2 {
+		t.Fatalf("test setup: expected split internal root, got isLeaf=%v children=%d", root.isLeaf, len(root.children))
+	}
+	sep := append([]byte(nil), root.keys[0]...)
+	leftID, rightID := root.children[0], root.children[1]
+	left, err := tr.loadNode(leftID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := tr.loadNode(rightID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !left.isLeaf || !right.isLeaf {
+		t.Skip("children are not leaves in this shape; skipping targeted boundary test")
+	}
+	if len(right.keys) == 0 || string(right.keys[0]) != string(sep) {
+		t.Fatalf("test setup: right child's first key %q != separator %q", right.keys[0], sep)
+	}
+	// Ayraç anahtarını sağdan çıkar, sola ekle: düz yaprak-zinciri sırası KORUNUR (tek kopya),
+	// ama sol çocuk artık üst sınırına (sep) EŞİT anahtar taşır → yapısal sınır ihlali.
+	right.keys = right.keys[1:]
+	right.values = right.values[1:]
+	left.keys = append(left.keys, sep)
+	left.values = append(left.values, []byte("v"))
+	if err := tr.storeNode(leftID, left); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.storeNode(rightID, right); err != nil {
+		t.Fatal(err)
+	}
+	// Yaprak-zinciri sırası hâlâ artan → (d) kontrolü kaçırır; yapısal (c) kontrolü YAKALAMALI.
+	if err := tr.checkInvariants(); err == nil {
+		t.Fatal("checkInvariants accepted a key equal to the parent separator in the left child; upper bound must be exclusive")
+	}
+}
