@@ -248,3 +248,48 @@ func TestInvariantsCatchBoundaryViolation(t *testing.T) {
 		t.Fatal("checkInvariants accepted a key equal to the parent separator in the left child; upper bound must be exclusive")
 	}
 }
+
+func TestDeleteBasic(t *testing.T) {
+	tr := newTree(t, 4096)
+	for _, k := range []string{"a", "b", "c"} {
+		tr.Insert([]byte(k), []byte("v"))
+	}
+	existed, err := tr.Delete([]byte("b"))
+	if err != nil || !existed {
+		t.Fatalf("Delete b = (%v,%v)", existed, err)
+	}
+	if _, found, _ := tr.Search([]byte("b")); found {
+		t.Fatal("b still present after delete")
+	}
+	if _, found, _ := tr.Search([]byte("a")); !found {
+		t.Fatal("a wrongly removed")
+	}
+	if existed, _ := tr.Delete([]byte("zzz")); existed {
+		t.Fatal("delete of missing key reported existed")
+	}
+}
+
+func TestDeleteWithMergeShrinksTree(t *testing.T) {
+	tr := newTree(t, 64) // çok küçük sayfa → 3 seviyeli ağaç, internal merge tetiklenir
+	var keys []string
+	for i := 1; i <= 60; i++ {
+		keys = append(keys, string([]byte{'0' + byte(i/10), '0' + byte(i%10)}))
+	}
+	for _, k := range keys {
+		tr.Insert([]byte(k), []byte("v"+k))
+	}
+	for _, k := range keys {
+		existed, err := tr.Delete([]byte(k))
+		if err != nil || !existed {
+			t.Fatalf("Delete %s = (%v,%v)", k, existed, err)
+		}
+		if err := tr.checkInvariants(); err != nil {
+			t.Fatalf("invariants broken after deleting %s: %v", k, err)
+		}
+	}
+	var count int
+	tr.Scan(func(k, v []byte) bool { count++; return true })
+	if count != 0 {
+		t.Fatalf("expected empty tree, scanned %d keys", count)
+	}
+}

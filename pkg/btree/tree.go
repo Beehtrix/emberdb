@@ -294,6 +294,178 @@ func (t *Tree) Scan(fn func(key, value []byte) bool) error {
 	return nil
 }
 
+// Delete removes key if present, rebalancing as needed.
+func (t *Tree) Delete(key []byte) (bool, error) {
+	existed, err := t.del(t.rootID, key)
+	if err != nil || !existed {
+		return existed, err
+	}
+	// Kök tek çocuklu iç düğüme düştüyse ağacı kısalt.
+	root, err := t.loadNode(t.rootID)
+	if err != nil {
+		return true, err
+	}
+	if !root.isLeaf && len(root.keys) == 0 {
+		t.rootID = root.children[0] // eski kök sayfası sızar (serbest liste yok — Faz 1)
+		if err := t.writeMeta(); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+// del removes key from the subtree at id; the parent repairs child underflow.
+func (t *Tree) del(id pager.PageID, key []byte) (bool, error) {
+	n, err := t.loadNode(id)
+	if err != nil {
+		return false, err
+	}
+	if n.isLeaf {
+		i := leafSearch(n, key)
+		if i >= len(n.keys) || !bytes.Equal(n.keys[i], key) {
+			return false, nil
+		}
+		n.keys = append(n.keys[:i], n.keys[i+1:]...)
+		n.values = append(n.values[:i], n.values[i+1:]...)
+		return true, t.storeNode(id, n)
+	}
+	ci := childIndex(n, key)
+	existed, err := t.del(n.children[ci], key)
+	if err != nil || !existed {
+		return existed, err
+	}
+	child, err := t.loadNode(n.children[ci])
+	if err != nil {
+		return true, err
+	}
+	if child.sizeBytes() >= t.p.PageSize()/2 {
+		return true, nil // underflow yok
+	}
+	if err := t.rebalance(n, ci); err != nil {
+		return true, err
+	}
+	return true, t.storeNode(id, n)
+}
+
+// rebalance repairs an underfull child at parent.children[ci] by borrowing
+// from a sibling when possible, otherwise merging with one.
+func (t *Tree) rebalance(parent *node, ci int) error {
+	childID := parent.children[ci]
+	child, err := t.loadNode(childID)
+	if err != nil {
+		return err
+	}
+	half := t.p.PageSize() / 2
+
+	if ci > 0 {
+		leftID := parent.children[ci-1]
+		left, err := t.loadNode(leftID)
+		if err != nil {
+			return err
+		}
+		if left.sizeBytes() > half && spareAfterGive(left) {
+			t.borrowFromLeft(parent, ci, left, child)
+			return t.storeMany(map[pager.PageID]*node{leftID: left, childID: child})
+		}
+	}
+	if ci < len(parent.children)-1 {
+		rightID := parent.children[ci+1]
+		right, err := t.loadNode(rightID)
+		if err != nil {
+			return err
+		}
+		if right.sizeBytes() > half && spareAfterGive(right) {
+			t.borrowFromRight(parent, ci, child, right)
+			return t.storeMany(map[pager.PageID]*node{childID: child, rightID: right})
+		}
+	}
+	// Ödünç mümkün değil → birleştir.
+	if ci > 0 {
+		leftID := parent.children[ci-1]
+		left, err := t.loadNode(leftID)
+		if err != nil {
+			return err
+		}
+		t.mergeInto(parent, ci-1, left, child) // left <- child, ayraç keys[ci-1]
+		return t.storeNode(leftID, left)       // child sayfası sızar
+	}
+	rightID := parent.children[ci+1]
+	right, err := t.loadNode(rightID)
+	if err != nil {
+		return err
+	}
+	t.mergeInto(parent, ci, child, right) // child <- right, ayraç keys[ci]
+	return t.storeNode(childID, child)    // right sayfası sızar
+}
+
+// spareAfterGive reports whether a node can lose one entry and stay non-empty.
+func spareAfterGive(n *node) bool { return len(n.keys) > 1 }
+
+// borrowFromLeft moves left's last entry into child's front and updates the
+// separator in the parent.
+func (t *Tree) borrowFromLeft(parent *node, ci int, left, child *node) {
+	last := len(left.keys) - 1
+	if child.isLeaf {
+		child.keys = insertBytesAt(child.keys, 0, left.keys[last])
+		child.values = insertBytesAt(child.values, 0, left.values[last])
+		left.keys = left.keys[:last]
+		left.values = left.values[:last]
+		parent.keys[ci-1] = append([]byte(nil), child.keys[0]...)
+	} else {
+		sep := parent.keys[ci-1]
+		child.keys = insertBytesAt(child.keys, 0, sep)
+		child.children = insertChildAt(child.children, 0, left.children[len(left.children)-1])
+		parent.keys[ci-1] = append([]byte(nil), left.keys[last]...)
+		left.keys = left.keys[:last]
+		left.children = left.children[:len(left.children)-1]
+	}
+}
+
+// borrowFromRight moves right's first entry into child's end and updates the
+// separator in the parent.
+func (t *Tree) borrowFromRight(parent *node, ci int, child, right *node) {
+	if child.isLeaf {
+		child.keys = append(child.keys, append([]byte(nil), right.keys[0]...))
+		child.values = append(child.values, append([]byte(nil), right.values[0]...))
+		right.keys = right.keys[1:]
+		right.values = right.values[1:]
+		parent.keys[ci] = append([]byte(nil), right.keys[0]...)
+	} else {
+		sep := parent.keys[ci]
+		child.keys = append(child.keys, append([]byte(nil), sep...))
+		child.children = append(child.children, right.children[0])
+		parent.keys[ci] = append([]byte(nil), right.keys[0]...)
+		right.keys = right.keys[1:]
+		right.children = right.children[1:]
+	}
+}
+
+// mergeInto folds the right node into the left node. sepIndex is the index of
+// the separator in the parent between them; it is removed.
+func (t *Tree) mergeInto(parent *node, sepIndex int, left, right *node) {
+	if left.isLeaf {
+		left.keys = append(left.keys, right.keys...)
+		left.values = append(left.values, right.values...)
+		left.nextLeaf = right.nextLeaf
+	} else {
+		left.keys = append(left.keys, append([]byte(nil), parent.keys[sepIndex]...))
+		left.keys = append(left.keys, right.keys...)
+		left.children = append(left.children, right.children...)
+	}
+	parent.keys = append(parent.keys[:sepIndex], parent.keys[sepIndex+1:]...)
+	parent.children = append(parent.children[:sepIndex+1], parent.children[sepIndex+2:]...)
+}
+
+// storeMany writes several nodes; used when a rebalance touches two pages.
+func (t *Tree) storeMany(m map[pager.PageID]*node) error {
+	for id, n := range m {
+		if err := t.storeNode(id, n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // checkInvariants verifies structural correctness; used by tests.
 func (t *Tree) checkInvariants() error {
 	if _, err := t.checkNode(t.rootID, nil, nil, true); err != nil {
