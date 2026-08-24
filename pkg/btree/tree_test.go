@@ -293,3 +293,32 @@ func TestDeleteWithMergeShrinksTree(t *testing.T) {
 		t.Fatalf("expected empty tree, scanned %d keys", count)
 	}
 }
+
+func TestDeleteDescendingRebalancesLeftSiblings(t *testing.T) {
+	tr := newTree(t, 64) // 3 seviyeli ağaç
+	var keys []string
+	for i := 1; i <= 60; i++ {
+		keys = append(keys, string([]byte{'0' + byte(i/10), '0' + byte(i%10)}))
+	}
+	for _, k := range keys {
+		if err := tr.Insert([]byte(k), []byte("v"+k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// AZALAN sırada sil → underflow hep sağ kenarda → borrowFromLeft + merge-left tetiklenir.
+	for i := len(keys) - 1; i >= 0; i-- {
+		k := keys[i]
+		existed, err := tr.Delete([]byte(k))
+		if err != nil || !existed {
+			t.Fatalf("Delete %s = (%v,%v)", k, existed, err)
+		}
+		if err := tr.checkInvariants(); err != nil {
+			t.Fatalf("invariants broken after deleting %s: %v", k, err)
+		}
+	}
+	var count int
+	tr.Scan(func(k, v []byte) bool { count++; return true })
+	if count != 0 {
+		t.Fatalf("expected empty tree, scanned %d keys", count)
+	}
+}
