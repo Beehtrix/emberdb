@@ -257,3 +257,39 @@ func insertChildAt(s []pager.PageID, i int, v pager.PageID) []pager.PageID {
 	s[i] = v
 	return s
 }
+
+// firstLeaf descends to the leftmost leaf.
+func (t *Tree) firstLeaf() (pager.PageID, error) {
+	id := t.rootID
+	for {
+		n, err := t.loadNode(id)
+		if err != nil {
+			return 0, err
+		}
+		if n.isLeaf {
+			return id, nil
+		}
+		id = n.children[0]
+	}
+}
+
+// Scan visits every key in ascending order until fn returns false.
+func (t *Tree) Scan(fn func(key, value []byte) bool) error {
+	id, err := t.firstLeaf()
+	if err != nil {
+		return err
+	}
+	for id != 0 {
+		n, err := t.loadNode(id)
+		if err != nil {
+			return err
+		}
+		for i := range n.keys {
+			if !fn(n.keys[i], n.values[i]) {
+				return nil
+			}
+		}
+		id = n.nextLeaf
+	}
+	return nil
+}

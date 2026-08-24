@@ -2,6 +2,7 @@ package btree
 
 import (
 	"path/filepath"
+	"sort"
 	"testing"
 
 	"github.com/retgere5/emberdb/pkg/pager"
@@ -135,5 +136,47 @@ func TestMultiLevelSplitAndLeafChain(t *testing.T) {
 	}
 	if chainCount != n {
 		t.Fatalf("leaf chain has %d keys, want %d", chainCount, n)
+	}
+}
+
+func TestScanOrderedAndPersistent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scan.db")
+	p, _ := pager.Open(path, 128)
+	tr, _ := Open(p)
+
+	keys := []string{"20", "05", "13", "01", "18", "09", "14", "02", "11", "07",
+		"16", "03", "19", "08", "12", "04", "17", "06", "15", "10"}
+	for _, k := range keys {
+		if err := tr.Insert([]byte(k), []byte("v"+k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.Sync()
+	p.Close()
+
+	// Yeniden aç → kalıcılık.
+	p2, _ := pager.Open(path, 128)
+	defer p2.Close()
+	tr2, err := Open(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	if err := tr2.Scan(func(k, v []byte) bool {
+		got = append(got, string(k))
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := append([]string(nil), keys...)
+	sort.Strings(want)
+	if len(got) != len(want) {
+		t.Fatalf("scanned %d keys, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("scan order[%d] = %s, want %s", i, got[i], want[i])
+		}
 	}
 }
