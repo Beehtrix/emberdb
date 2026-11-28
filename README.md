@@ -37,3 +37,7 @@ operations against an in-memory oracle and verifies the tree's invariants.
 ## Status
 
 Phase 1 of a staged build. Each phase is documented as it lands.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
