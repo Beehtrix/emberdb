@@ -425,6 +425,12 @@ func (x *executor) selectRows(s *sql.Select) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	// need is how many rows an unsorted scan has to collect before it can
+	// stop, or -1 for all of them (no LIMIT, or one too large to add up).
+	need := int64(-1)
+	if limit >= 0 && offset <= math.MaxInt64-limit {
+		need = offset + limit
+	}
 
 	type outRow struct{ vals, keys []interface{} }
 	var out []outRow
@@ -444,7 +450,7 @@ func (x *executor) selectRows(s *sql.Select) (*Result, error) {
 		out = append(out, outRow{vals, keys})
 		// Unsorted rows arrive in their final order, so the scan can stop
 		// as soon as it has enough of them.
-		return sorting || limit < 0 || int64(len(out)) < offset+limit, nil
+		return sorting || need < 0 || int64(len(out)) < need, nil
 	}
 	if t == nil {
 		keep := true

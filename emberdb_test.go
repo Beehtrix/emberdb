@@ -344,6 +344,7 @@ func TestOrderBy(t *testing.T) {
 		{"SELECT id FROM nums ORDER BY id DESC LIMIT 2", "4, 3"},
 		{"SELECT id FROM nums LIMIT 2 OFFSET 1", "2, 3"},
 		{"SELECT id FROM nums LIMIT 0", ""},
+		{"SELECT id FROM nums LIMIT 9223372036854775807 OFFSET 1", "2, 3, 4"},
 	} {
 		if got := query(t, d, c.q); got != c.want {
 			t.Errorf("%s\n got  %s\n want %s", c.q, got, c.want)
