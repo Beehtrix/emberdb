@@ -5,10 +5,15 @@
 package bank
 
 import (
+	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"os/exec"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/retgere5/emberdb/pkg/db"
 )
@@ -140,6 +145,46 @@ func Verify(d *db.DB) (uint64, error) {
 		return 0, fmt.Errorf("bank: accounts add up to %d, want %d", total, Total)
 	}
 	return seq, nil
+}
+
+// WriterFailed is the exit code a writer process should use when RunWriter
+// returns, so KillWriter can tell a writer that stopped on its own.
+const WriterFailed = 3
+
+// KillWriter starts cmd, a process running RunWriter, kills it after the
+// given time, and returns the last transfer it acknowledged (0 if none). The
+// acks are read to the end of the pipe, which comes only after the process is
+// gone, so none is missed.
+func KillWriter(cmd *exec.Cmd, after time.Duration) (uint64, error) {
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, err
+	}
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	acks := make(chan uint64, 1)
+	go func() {
+		var last uint64
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			var n uint64
+			if _, err := fmt.Sscanf(sc.Text(), "ack %d", &n); err == nil {
+				last = n
+			}
+		}
+		acks <- last
+	}()
+	time.Sleep(after)
+	cmd.Process.Kill() // an error here means it already exited; the exit code tells
+	last := <-acks
+	cmd.Wait()
+	if cmd.ProcessState.ExitCode() == WriterFailed {
+		return 0, fmt.Errorf("bank: the writer stopped on its own: %s", strings.TrimSpace(stderr.String()))
+	}
+	return last, nil
 }
 
 // RunWriter opens the database at path and runs transfers without end,
