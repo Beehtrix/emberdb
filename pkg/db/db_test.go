@@ -131,33 +131,13 @@ func TestCloseRollsBackOpenTx(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if err := tx.Put([]byte("y"), []byte("2")); !errors.Is(err, ErrTxDone) {
-		t.Fatalf("tx.Put after Close = %v, want ErrTxDone", err)
+	if err := tx.Put([]byte("y"), []byte("2")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("tx.Put after Close = %v, want ErrClosed", err)
 	}
 	d = openTest(t, fs, memPath, Options{})
 	defer d.Close()
 	if _, found, _ := d.Get([]byte("x")); found {
 		t.Fatal("a transaction left open at Close was committed")
-	}
-}
-
-func TestOneTransactionAtATime(t *testing.T) {
-	d, _ := memDB(t, 128)
-	defer d.Close()
-	mustPut(t, d, "a", "1")
-	tx, _ := d.Begin()
-	defer tx.Rollback()
-	if _, err := d.Begin(); !errors.Is(err, ErrTxOpen) {
-		t.Fatalf("second Begin = %v, want ErrTxOpen", err)
-	}
-	if err := d.Put([]byte("b"), []byte("2")); !errors.Is(err, ErrTxOpen) {
-		t.Fatalf("d.Put during a transaction = %v, want ErrTxOpen", err)
-	}
-	if _, err := d.Delete([]byte("a")); !errors.Is(err, ErrTxOpen) {
-		t.Fatalf("d.Delete during a transaction = %v, want ErrTxOpen", err)
-	}
-	if v, found, err := d.Get([]byte("a")); err != nil || !found || string(v) != "1" {
-		t.Fatalf("d.Get during a transaction = (%q, %v, %v)", v, found, err)
 	}
 }
 
@@ -402,8 +382,8 @@ func TestUseAfterClose(t *testing.T) {
 			t.Errorf("%s after Close = %v, want ErrClosed", name, err)
 		}
 	}
-	if err := tx.Commit(); !errors.Is(err, ErrTxDone) {
-		t.Errorf("Commit of a transaction ended by Close = %v, want ErrTxDone", err)
+	if err := tx.Commit(); !errors.Is(err, ErrClosed) {
+		t.Errorf("Commit of a transaction left open at Close = %v, want ErrClosed", err)
 	}
 }
 

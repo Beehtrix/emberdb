@@ -12,14 +12,19 @@
 // it began left it, however many commits follow; the log keeps the older page
 // images it needs until it ends.
 //
-// A DB is meant for one goroutine, and only one write transaction can be open
-// at a time. Only one process may have a database open.
+// A DB is safe for concurrent use by many goroutines; a Tx is for one
+// goroutine. Read transactions never wait. Write transactions take turns:
+// Begin waits for the open one to end, up to Options.BusyTimeout, so a
+// goroutine that holds a write transaction must not start another one. Only
+// one process may have a database open.
 package db
 
 import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/retgere5/emberdb/pkg/btree"
 	"github.com/retgere5/emberdb/pkg/pager"
@@ -33,9 +38,14 @@ const DefaultPageSize = pager.DefaultPageSize
 // DefaultCheckpointSize is the log size, in bytes, that triggers a checkpoint.
 const DefaultCheckpointSize = 4 << 20
 
+// DefaultBusyTimeout is how long Begin waits for an open write transaction to
+// end, unless Options says otherwise.
+const DefaultBusyTimeout = 5 * time.Second
+
 // Errors returned by the database.
 var (
-	ErrTxOpen      = errors.New("emberdb: a transaction is already open")
+	ErrBusy        = errors.New("emberdb: database is busy: another write transaction is open")
+	ErrConflict    = errors.New("emberdb: another transaction committed after this one began; roll back and try again")
 	ErrTxDone      = errors.New("emberdb: transaction already committed or rolled back")
 	ErrReadOnly    = errors.New("emberdb: read-only transaction")
 	ErrTxAborted   = errors.New("emberdb: transaction aborted by an earlier error; roll it back")
@@ -55,22 +65,41 @@ type Options struct {
 	// CheckpointSize is the log size that triggers a checkpoint (0 means
 	// DefaultCheckpointSize).
 	CheckpointSize int64
+	// BusyTimeout is how long Begin and Upgrade wait for an open write
+	// transaction to end before they fail with ErrBusy (0 means
+	// DefaultBusyTimeout; a negative value waits for as long as it takes).
+	BusyTimeout time.Duration
 
 	fs vfs.FS // file system for tests; nil means vfs.OS
 }
 
 // DB is an open database.
+//
+// Four locks share the work, always taken in this order when more than one
+// is held: walWrite, idx, mu. The writer role is taken before all of them.
 type DB struct {
 	opts     Options
 	pager    *pager.Pager
 	log      *wal.Log
 	pageSize int
-	latest   snapshot       // what the last commit left
-	versions versionIndex   // the page images in the log
-	readers  map[uint64]int // open read transactions per snapshot
-	tx       *Tx            // the open write transaction, if any
-	failed   error          // set after an I/O error that leaves the files uncertain
-	closed   bool
+
+	wlock   chan struct{} // holds a token while a write transaction is open
+	closing chan struct{} // closed by Close, to wake goroutines waiting in Begin
+
+	// walWrite lets one commit, checkpoint or Close write the files at a time.
+	walWrite sync.Mutex
+
+	// idx guards the version index, and the log frames it points to: a
+	// reader holds it while it reads a frame, so the log cannot start over
+	// under it.
+	idx      sync.RWMutex
+	versions versionIndex
+
+	mu      sync.Mutex     // guards the fields below
+	latest  snapshot       // what the last commit left
+	readers map[uint64]int // open read transactions per snapshot
+	failed  error          // set after an I/O error that leaves the files uncertain
+	closed  bool
 }
 
 // Open opens the database at path, creating it if it does not exist. The log
@@ -88,6 +117,9 @@ func Open(path string, opts *Options) (*DB, error) {
 	}
 	if o.CheckpointSize <= 0 {
 		o.CheckpointSize = DefaultCheckpointSize
+	}
+	if o.BusyTimeout == 0 {
+		o.BusyTimeout = DefaultBusyTimeout
 	}
 	dbf, createdDB, err := o.fs.OpenFile(path)
 	if err != nil {
@@ -127,8 +159,10 @@ func open(o Options, path string, dbf, walf vfs.File, created bool) (*DB, error)
 	}
 	d := &DB{
 		opts: o, pager: p, log: log, pageSize: pageSize,
-		latest:   snapshot{root: m.root, freeHead: m.freeHead, pageCount: p.PageCount()},
+		wlock:    make(chan struct{}, 1),
+		closing:  make(chan struct{}),
 		versions: versionIndex{},
+		latest:   snapshot{root: m.root, freeHead: m.freeHead, pageCount: p.PageCount()},
 		readers:  map[uint64]int{},
 	}
 	if p.PageCount() == 0 {
@@ -197,7 +231,10 @@ func readMeta(dbf vfs.File, pageSize int, size int64) (meta, error) {
 // initialize creates an empty database: page 0 is the meta page and page 1 an
 // empty leaf. It runs as an ordinary commit, so creation is crash-safe too.
 func (d *DB) initialize() error {
-	tx := d.begin()
+	if err := d.acquireWriter(); err != nil {
+		return err
+	}
+	tx := d.newWriteTx(d.latest)
 	tx.pages.pageCount = 1 // page 0 is reserved for the meta page
 	tree, err := btree.Create(tx.pages)
 	if err != nil {
@@ -211,11 +248,17 @@ func (d *DB) initialize() error {
 	// A commit that reached the log but whose checkpoint failed still
 	// succeeds and only marks the handle failed; Open must report that
 	// instead of returning it.
-	return d.failed
+	return d.usable()
 }
 
 // usable returns the error every call on a closed or failed database gets.
 func (d *DB) usable() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.usableLocked()
+}
+
+func (d *DB) usableLocked() error {
 	if d.closed {
 		return ErrClosed
 	}
@@ -224,6 +267,8 @@ func (d *DB) usable() error {
 
 // fail puts the database into the failed state and returns the error callers see.
 func (d *DB) fail(cause error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.failed == nil {
 		d.failed = fmt.Errorf("%w: %w", ErrFailed, cause)
 	}
@@ -234,29 +279,67 @@ func (d *DB) fail(cause error) error {
 // Put rejects a larger entry with btree.ErrEntryTooLarge.
 func (d *DB) MaxEntrySize() int { return btree.MaxEntrySize(d.pageSize) }
 
-// Begin starts a write transaction.
+// Begin starts a write transaction. Only one can be open at a time: Begin
+// waits for the open one to end, and fails with ErrBusy after
+// Options.BusyTimeout.
 func (d *DB) Begin() (*Tx, error) {
-	if err := d.usable(); err != nil {
+	if err := d.acquireWriter(); err != nil {
 		return nil, err
 	}
-	if d.tx != nil {
-		return nil, ErrTxOpen
+	d.mu.Lock()
+	err := d.usableLocked()
+	snap := d.latest
+	d.mu.Unlock()
+	if err != nil {
+		d.releaseWriter()
+		return nil, err
 	}
-	return d.begin(), nil
+	return d.newWriteTx(snap), nil
 }
 
-func (d *DB) begin() *Tx {
-	snap := d.latest
+// newWriteTx starts a write transaction from snap. The caller holds the
+// writer role, so snap stays the latest commit until the transaction ends.
+func (d *DB) newWriteTx(snap snapshot) *Tx {
 	pages := &txPages{db: d, seq: snap.seq, dirty: map[pager.PageID]pager.Page{}, pageCount: snap.pageCount, freeHead: snap.freeHead}
-	tx := &Tx{db: d, snap: snap, writable: true, pages: pages, tree: btree.New(pages, snap.root)}
-	d.tx = tx
-	return tx
+	return &Tx{db: d, snap: snap, writable: true, pages: pages, tree: btree.New(pages, snap.root)}
 }
+
+// acquireWriter takes the writer role, waiting up to Options.BusyTimeout for
+// the open write transaction to end.
+func (d *DB) acquireWriter() error {
+	if err := d.usable(); err != nil {
+		return err
+	}
+	select {
+	case d.wlock <- struct{}{}:
+		return nil
+	default:
+	}
+	var timeout <-chan time.Time
+	if d.opts.BusyTimeout > 0 {
+		t := time.NewTimer(d.opts.BusyTimeout)
+		defer t.Stop()
+		timeout = t.C
+	}
+	select {
+	case d.wlock <- struct{}{}:
+		return nil
+	case <-d.closing:
+		return ErrClosed
+	case <-timeout:
+		return ErrBusy
+	}
+}
+
+func (d *DB) releaseWriter() { <-d.wlock }
 
 // BeginRead starts a read transaction. It sees the database as the last
-// commit left it, and later commits do not change what it sees.
+// commit left it, and later commits do not change what it sees. It never
+// waits for a write transaction.
 func (d *DB) BeginRead() (*Tx, error) {
-	if err := d.usable(); err != nil {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.usableLocked(); err != nil {
 		return nil, err
 	}
 	snap := d.latest
@@ -359,33 +442,45 @@ func (d *DB) Check() error {
 
 // Checkpoint copies committed pages from the log into the database file and,
 // unless a read transaction still needs older pages, empties the log. It runs
-// on its own when the log grows past Options.CheckpointSize, and on Close.
+// on its own when the log grows past Options.CheckpointSize, and on Close. It
+// does not wait for an open write transaction, only for a commit under way.
 func (d *DB) Checkpoint() error {
+	d.walWrite.Lock()
+	defer d.walWrite.Unlock()
 	if err := d.usable(); err != nil {
 		return err
 	}
-	if err := d.checkpoint(); err != nil {
+	if err := d.checkpoint(false); err != nil {
 		return d.fail(err)
 	}
 	return nil
 }
 
-// Close rolls back an open transaction, checkpoints, and closes the files.
-// After a failure it only closes the files. Read transactions still open can
-// no longer read.
+// Close checkpoints and closes the files; after a failure it only closes
+// them. Transactions still open can no longer read, a write transaction
+// still open is not committed, and goroutines waiting in Begin get
+// ErrClosed. Close waits for a commit under way to finish.
 func (d *DB) Close() error {
+	d.mu.Lock()
 	if d.closed {
+		d.mu.Unlock()
 		return ErrClosed
 	}
-	if d.tx != nil {
-		d.tx.finish()
-	}
-	d.readers = map[uint64]int{} // the checkpoint can copy everything now
-	var err error
-	if d.failed == nil {
-		err = d.checkpoint()
-	}
 	d.closed = true
+	close(d.closing)
+	d.mu.Unlock()
+
+	d.walWrite.Lock()
+	defer d.walWrite.Unlock()
+	// Wait for page reads under way. The ones that start later see that the
+	// database is closed, so the checkpoint below can ignore the snapshots
+	// of open read transactions.
+	d.idx.Lock()
+	d.idx.Unlock()
+	var err error
+	if failed := d.failedNow(); failed == nil {
+		err = d.checkpoint(true)
+	}
 	if cerr := d.log.Close(); err == nil {
 		err = cerr
 	}

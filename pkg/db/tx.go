@@ -109,14 +109,49 @@ func (tx *Tx) Rollback() error {
 
 func (tx *Tx) finish() {
 	tx.done = true
+	d := tx.db
 	if !tx.writable {
-		tx.db.removeReader(tx.snap.seq)
+		d.mu.Lock()
+		d.removeReader(tx.snap.seq)
+		d.mu.Unlock()
 		return
 	}
 	tx.pages.dirty = nil
-	if tx.db.tx == tx {
-		tx.db.tx = nil
+	d.releaseWriter()
+}
+
+// Upgrade turns a read transaction into a write transaction. Like Begin, it
+// waits for an open write transaction to end. If another transaction
+// committed after this one began, what this one read may be out of date, so
+// Upgrade fails with ErrConflict and the transaction stays a read
+// transaction. Upgrading a write transaction does nothing.
+func (tx *Tx) Upgrade() error {
+	if err := tx.usable(); err != nil {
+		return err
 	}
+	if tx.writable {
+		return nil
+	}
+	d := tx.db
+	if err := d.acquireWriter(); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	err := d.usableLocked()
+	if err == nil && d.latest.seq != tx.snap.seq {
+		err = ErrConflict
+	}
+	if err == nil {
+		d.removeReader(tx.snap.seq)
+	}
+	d.mu.Unlock()
+	if err != nil {
+		d.releaseWriter()
+		return err
+	}
+	w := d.newWriteTx(tx.snap)
+	tx.writable, tx.pages, tx.tree = true, w.pages, w.tree
+	return nil
 }
 
 // Commit makes the transaction's changes durable and visible. When Commit
@@ -154,6 +189,11 @@ func (tx *Tx) commit() error {
 		frames[i] = wal.Frame{PageID: id, Data: s.dirty[id]}
 	}
 
+	d.walWrite.Lock()
+	defer d.walWrite.Unlock()
+	if err := d.usable(); err != nil {
+		return err // closed while the transaction was open
+	}
 	first, err := d.log.Append(frames)
 	if err != nil {
 		return d.fail(err)
@@ -162,17 +202,23 @@ func (tx *Tx) commit() error {
 	// until a checkpoint copies them into the database file; the version
 	// index tells later transactions where they are. The index learns about
 	// them before the new snapshot is published, so a transaction that
-	// starts from that snapshot finds every page of it.
-	seq := d.latest.seq + 1
+	// starts from that snapshot finds every page of it. Holding the writer
+	// role, this transaction's snapshot is still the latest commit.
+	seq := tx.snap.seq + 1
+	d.idx.Lock()
 	for i, fr := range frames {
 		d.versions.add(seq, fr.PageID, first+int64(i*d.log.FrameSize()))
 	}
+	d.idx.Unlock()
+	d.mu.Lock()
 	d.latest = snapshot{seq: seq, root: root, freeHead: s.freeHead, pageCount: s.pageCount}
-	if d.log.Size() >= d.opts.CheckpointSize {
+	closing := d.closed
+	d.mu.Unlock()
+	if !closing && d.log.Size() >= d.opts.CheckpointSize {
 		// A failed checkpoint leaves the transaction safe in the log, and
 		// the next Open copies it into the file, so Commit still succeeds
 		// and only this handle becomes unusable.
-		if err := d.checkpoint(); err != nil {
+		if err := d.checkpoint(false); err != nil {
 			d.fail(err)
 		}
 	}
