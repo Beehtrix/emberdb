@@ -77,6 +77,14 @@ func (tx *Tx) Scan(fn func(key, value []byte) bool) error {
 	return tx.check(tx.tree.Scan(fn))
 }
 
+// ScanFrom is Scan starting at the first key that is at least start.
+func (tx *Tx) ScanFrom(start []byte, fn func(key, value []byte) bool) error {
+	if err := tx.usable(); err != nil {
+		return err
+	}
+	return tx.check(tx.tree.ScanFrom(start, fn))
+}
+
 // Rollback discards the transaction. Nothing has reached the files yet, so
 // there is nothing to undo.
 func (tx *Tx) Rollback() error {

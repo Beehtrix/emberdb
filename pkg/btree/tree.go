@@ -285,40 +285,37 @@ func insertChildAt(s []pager.PageID, i int, v pager.PageID) []pager.PageID {
 	return s
 }
 
-// firstLeaf descends to the leftmost leaf.
-func (t *Tree) firstLeaf() (pager.PageID, error) {
-	id := t.rootID
-	for {
-		n, err := t.loadNode(id)
-		if err != nil {
-			return 0, err
-		}
-		if n.isLeaf {
-			return id, nil
-		}
-		id = n.children[0]
-	}
-}
-
 // Scan visits every key in ascending order until fn returns false.
 func (t *Tree) Scan(fn func(key, value []byte) bool) error {
-	id, err := t.firstLeaf()
+	return t.ScanFrom(nil, fn)
+}
+
+// ScanFrom visits every key that is at least start, in ascending order,
+// until fn returns false. It goes down to the leaf where start belongs and
+// then follows the leaf chain.
+func (t *Tree) ScanFrom(start []byte, fn func(key, value []byte) bool) error {
+	n, err := t.loadNode(t.rootID)
 	if err != nil {
 		return err
 	}
-	for id != 0 {
-		n, err := t.loadNode(id)
-		if err != nil {
+	for !n.isLeaf {
+		if n, err = t.loadNode(n.children[childIndex(n, start)]); err != nil {
 			return err
 		}
-		for i := range n.keys {
+	}
+	for i := leafSearch(n, start); ; i = 0 {
+		for ; i < len(n.keys); i++ {
 			if !fn(n.keys[i], n.values[i]) {
 				return nil
 			}
 		}
-		id = n.nextLeaf
+		if n.nextLeaf == 0 {
+			return nil
+		}
+		if n, err = t.loadNode(n.nextLeaf); err != nil {
+			return err
+		}
 	}
-	return nil
 }
 
 // Delete removes key if present, rebalancing as needed.

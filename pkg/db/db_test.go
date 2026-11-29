@@ -501,3 +501,32 @@ func TestRandomTransactionsMatchOracle(t *testing.T) {
 		}
 	}
 }
+
+func TestTxScanFrom(t *testing.T) {
+	d, _ := memDB(t, 64)
+	defer d.Close()
+	for _, k := range []string{"a", "b", "c", "d"} {
+		mustPut(t, d, k, "v")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := tx.Put([]byte("bb"), []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Delete([]byte("c")); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	if err := tx.ScanFrom([]byte("b"), func(k, v []byte) bool {
+		got = append(got, string(k))
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(got) != "[b bb d]" {
+		t.Fatalf("ScanFrom inside the transaction = %v, want [b bb d]", got)
+	}
+}

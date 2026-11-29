@@ -737,3 +737,56 @@ func TestOracleUnevenEntrySizes(t *testing.T) {
 		})
 	}
 }
+
+func TestScanFrom(t *testing.T) {
+	tr, _ := newTree(t, 64)
+	var keys []string
+	for i := 0; i < 200; i++ {
+		keys = append(keys, fmt.Sprintf("%03d", i))
+	}
+	for _, i := range rand.New(rand.NewSource(3)).Perm(len(keys)) {
+		if err := tr.Insert([]byte(keys[i]), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	from := func(start string, limit int) []string {
+		t.Helper()
+		var got []string
+		if err := tr.ScanFrom([]byte(start), func(k, v []byte) bool {
+			got = append(got, string(k))
+			return limit == 0 || len(got) < limit
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	check := func(live []string) {
+		t.Helper()
+		for _, start := range []string{"", "000", "050", "0505", "199", "1990", "999"} {
+			var want []string
+			for _, k := range live {
+				if k >= start {
+					want = append(want, k)
+				}
+			}
+			if got := from(start, 0); fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("ScanFrom(%q) = %v, want %v", start, got, want)
+			}
+		}
+	}
+	check(keys)
+	if got := from("050", 3); fmt.Sprint(got) != "[050 051 052]" {
+		t.Fatalf("ScanFrom with a stop = %v", got)
+	}
+	var live []string
+	for i, k := range keys {
+		if i%2 == 0 {
+			if _, err := tr.Delete([]byte(k)); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			live = append(live, k)
+		}
+	}
+	check(live)
+}
