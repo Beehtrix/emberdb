@@ -6,9 +6,17 @@ import (
 	"strings"
 )
 
-// maxDepth caps how deeply expressions may nest, so that no input can run
-// the parser out of stack.
-const maxDepth = 1000
+// Limits on expressions. maxHeight caps the height of an expression tree,
+// counted in operators, as SQLite does. A long chain such as 1 + 1 + ... + 1
+// is parsed in a loop but still builds a deep tree, and the cap keeps the
+// code that walks the tree (printing it, or evaluating it) from recursing
+// without bound. maxDepth caps the parser's own recursion, which nested
+// parentheses drive even when the tree stays flat. It leaves room for two
+// levels per operator, which is what parsing a printed tree takes.
+const (
+	maxHeight = 1000
+	maxDepth  = 2*maxHeight + 100
+)
 
 // Parse parses a single statement. One semicolon may follow it.
 func Parse(src string) (Stmt, error) {
@@ -488,102 +496,113 @@ func binary(t Token) (binaryOp, bool) {
 	return b, ok
 }
 
-func (p *parser) expr() (Expr, error) { return p.exprAbove(precOr) }
+func (p *parser) expr() (Expr, error) {
+	e, _, err := p.exprAbove(precOr)
+	return e, err
+}
 
 // exprAbove parses an expression whose operators all bind at least as
-// tightly as level min. This is precedence climbing: parse one operand, then
-// keep taking operators for as long as they bind tightly enough, parsing
-// each right-hand side one level up so that operators of the same level
-// group to the left.
-func (p *parser) exprAbove(min int) (Expr, error) {
+// tightly as level min, and returns it with its height. This is precedence
+// climbing: parse one operand, then keep taking operators for as long as
+// they bind tightly enough, parsing each right-hand side one level up so
+// that operators of the same level group to the left.
+func (p *parser) exprAbove(min int) (Expr, int, error) {
 	p.depth++
 	defer func() { p.depth-- }()
 	if p.depth > maxDepth {
-		return nil, p.errorAt(p.peek(), "expression nested too deeply")
+		return nil, 0, p.errorAt(p.peek(), "expression nested too deeply")
 	}
 
 	var left Expr
+	var height int
 	var err error
+	start := p.peek()
 	switch {
 	case p.acceptKeyword("NOT"):
 		var x Expr
-		if x, err = p.exprAbove(precNot); err != nil {
-			return nil, err
+		if x, height, err = p.exprAbove(precNot); err != nil {
+			return nil, 0, err
 		}
-		left = &Unary{Op: OpNot, X: x}
+		left, height = &Unary{Op: OpNot, X: x}, height+1
 	case p.acceptOp("-"):
 		var x Expr
-		if x, err = p.exprAbove(precNeg); err != nil {
-			return nil, err
+		if x, height, err = p.exprAbove(precNeg); err != nil {
+			return nil, 0, err
 		}
-		left = &Unary{Op: OpNeg, X: x}
+		left, height = &Unary{Op: OpNeg, X: x}, height+1
 	default:
-		if left, err = p.primary(); err != nil {
-			return nil, err
+		if left, height, err = p.primary(); err != nil {
+			return nil, 0, err
 		}
 	}
 
 	for {
+		if height > maxHeight {
+			return nil, 0, p.errorAt(start, "expression tree is too deep (more than %d operators)", maxHeight)
+		}
 		if p.isKeyword("IS") && precIs >= min {
 			p.next()
 			not := p.acceptKeyword("NOT")
 			if err := p.expectKeyword("NULL"); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
-			left = &IsNull{X: left, Not: not}
+			left, height = &IsNull{X: left, Not: not}, height+1
 			continue
 		}
 		b, ok := binary(p.peek())
 		if !ok || b.prec < min {
-			return left, nil
+			return left, height, nil
 		}
 		p.next()
-		right, err := p.exprAbove(b.prec + 1)
+		right, rh, err := p.exprAbove(b.prec + 1)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		left = &Binary{Op: b.op, L: left, R: right}
+		if rh > height {
+			height = rh
+		}
+		left, height = &Binary{Op: b.op, L: left, R: right}, height+1
 		// a < b < c reads like a range test but would compare a boolean
 		// with c, so comparisons do not chain.
 		if next, ok := binary(p.peek()); ok && b.prec == precCompare && next.prec == precCompare {
-			return nil, p.errorAt(p.peek(), "comparison operators cannot be chained")
+			return nil, 0, p.errorAt(p.peek(), "comparison operators cannot be chained")
 		}
 	}
 }
 
 // primary parses a literal, a column name, a placeholder or a parenthesized
-// expression.
-func (p *parser) primary() (Expr, error) {
+// expression, and returns it with its height.
+func (p *parser) primary() (Expr, int, error) {
 	t := p.peek()
 	switch {
 	case t.Kind == TokInt:
 		p.next()
 		v, err := strconv.ParseInt(t.Text, 10, 64)
 		if err != nil {
-			return nil, p.errorAt(t, "integer out of range")
+			return nil, 0, p.errorAt(t, "integer out of range")
 		}
-		return &IntLit{Value: v}, nil
+		return &IntLit{Value: v}, 0, nil
 	case t.Kind == TokString:
 		p.next()
-		return &StrLit{Value: t.Text}, nil
+		return &StrLit{Value: t.Text}, 0, nil
 	case t.Kind == TokParam:
 		p.next()
 		p.params++
-		return &Param{Index: p.params}, nil
+		return &Param{Index: p.params}, 0, nil
 	case t.Kind == TokIdent:
 		p.next()
-		return &ColumnRef{Name: t.Text}, nil
+		return &ColumnRef{Name: t.Text}, 0, nil
 	case p.acceptKeyword("NULL"):
-		return &NullLit{}, nil
+		return &NullLit{}, 0, nil
 	case p.acceptOp("("):
-		e, err := p.expr()
+		e, height, err := p.exprAbove(precOr)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if err := p.expectOp(")"); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		return e, nil
+		return e, height, nil
 	}
-	return nil, p.unexpected("an expression")
+	return nil, 0, p.unexpected("an expression")
 }
