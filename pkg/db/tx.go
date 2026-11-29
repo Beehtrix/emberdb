@@ -10,14 +10,17 @@ import (
 	"github.com/retgere5/emberdb/pkg/wal"
 )
 
-// Tx is a transaction. Its changes are invisible outside it until Commit, and
-// discarded by Rollback.
+// Tx is a transaction. A write transaction's changes are invisible outside it
+// until Commit, and discarded by Rollback. A read transaction sees the
+// database as the commit before it began left it, and changes nothing.
 type Tx struct {
-	db      *DB
-	pages   *txPages
-	tree    *btree.Tree
-	done    bool
-	aborted error // first error that may have left the tree half-changed
+	db       *DB
+	snap     snapshot // the commit this transaction started from
+	writable bool
+	pages    *txPages // a write transaction's pages; nil for a read transaction
+	tree     *btree.Tree
+	done     bool
+	aborted  error // first error that may have left the tree half-changed
 }
 
 func (tx *Tx) usable() error {
@@ -42,10 +45,16 @@ func (tx *Tx) check(err error) error {
 	return err
 }
 
+// Writable reports whether the transaction can change the database.
+func (tx *Tx) Writable() bool { return tx.writable }
+
 // Put sets key to value.
 func (tx *Tx) Put(key, value []byte) error {
 	if err := tx.usable(); err != nil {
 		return err
+	}
+	if !tx.writable {
+		return ErrReadOnly
 	}
 	return tx.check(tx.tree.Insert(key, value))
 }
@@ -63,6 +72,9 @@ func (tx *Tx) Get(key []byte) ([]byte, bool, error) {
 func (tx *Tx) Delete(key []byte) (bool, error) {
 	if err := tx.usable(); err != nil {
 		return false, err
+	}
+	if !tx.writable {
+		return false, ErrReadOnly
 	}
 	existed, err := tx.tree.Delete(key)
 	return existed, tx.check(err)
@@ -97,6 +109,10 @@ func (tx *Tx) Rollback() error {
 
 func (tx *Tx) finish() {
 	tx.done = true
+	if !tx.writable {
+		tx.db.removeReader(tx.snap.seq)
+		return
+	}
 	tx.pages.dirty = nil
 	if tx.db.tx == tx {
 		tx.db.tx = nil
@@ -105,8 +121,12 @@ func (tx *Tx) finish() {
 
 // Commit makes the transaction's changes durable and visible. When Commit
 // returns nil the changes survive a crash. When it returns an error the
-// outcome is unknown: reopen the database to find out.
+// outcome is unknown: reopen the database to find out. Committing a read
+// transaction just ends it.
 func (tx *Tx) Commit() error {
+	if !tx.writable {
+		return tx.Rollback()
+	}
 	if err := tx.usable(); err != nil {
 		return err
 	}
@@ -118,7 +138,7 @@ func (tx *Tx) commit() error {
 	defer tx.finish()
 
 	root := tx.tree.Root()
-	if root != d.root || s.freeHead != d.freeHead {
+	if root != tx.snap.root || s.freeHead != tx.snap.freeHead {
 		s.dirty[0] = encodeMeta(meta{pageSize: d.pageSize, root: root, freeHead: s.freeHead})
 	}
 	if len(s.dirty) == 0 {
@@ -134,21 +154,24 @@ func (tx *Tx) commit() error {
 		frames[i] = wal.Frame{PageID: id, Data: s.dirty[id]}
 	}
 
-	if _, err := d.log.Append(frames); err != nil {
+	first, err := d.log.Append(frames)
+	if err != nil {
 		return d.fail(err)
 	}
-	// The transaction is durable from here on. If writing it to the database
-	// file fails, it stays in the log and the next Open writes it again, so
-	// Commit still succeeds and only this handle becomes unusable.
-	// Pages are written in ascending order, so new pages are appended in turn.
-	for _, fr := range frames {
-		if err := d.pager.WritePage(fr.PageID, fr.Data); err != nil {
-			d.fail(err)
-			return nil
-		}
+	// The transaction is durable from here on. Its pages stay in the log
+	// until a checkpoint copies them into the database file; the version
+	// index tells later transactions where they are. The index learns about
+	// them before the new snapshot is published, so a transaction that
+	// starts from that snapshot finds every page of it.
+	seq := d.latest.seq + 1
+	for i, fr := range frames {
+		d.versions.add(seq, fr.PageID, first+int64(i*d.log.FrameSize()))
 	}
-	d.root, d.freeHead = root, s.freeHead
+	d.latest = snapshot{seq: seq, root: root, freeHead: s.freeHead, pageCount: s.pageCount}
 	if d.log.Size() >= d.opts.CheckpointSize {
+		// A failed checkpoint leaves the transaction safe in the log, and
+		// the next Open copies it into the file, so Commit still succeeds
+		// and only this handle becomes unusable.
 		if err := d.checkpoint(); err != nil {
 			d.fail(err)
 		}
@@ -156,11 +179,12 @@ func (tx *Tx) commit() error {
 	return nil
 }
 
-// txPages is the page store a transaction's tree runs on. Reads see the
-// transaction's own writes first and the committed database after that;
-// writes stay in memory until Commit.
+// txPages is the page store a write transaction's tree runs on. Reads see
+// the transaction's own writes first and its snapshot after that; writes
+// stay in memory until Commit.
 type txPages struct {
 	db        *DB
+	seq       uint64 // the snapshot the transaction started from
 	dirty     map[pager.PageID]pager.Page
 	pageCount int
 	freeHead  pager.PageID
@@ -172,7 +196,7 @@ func (s *txPages) ReadPage(id pager.PageID) (pager.Page, error) {
 	if p, ok := s.dirty[id]; ok {
 		return p, nil
 	}
-	return s.db.pager.ReadPage(id)
+	return s.db.readPage(id, s.seq)
 }
 
 func (s *txPages) WritePage(id pager.PageID, data pager.Page) error {

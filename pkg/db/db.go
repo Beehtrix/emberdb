@@ -2,13 +2,18 @@
 // file, made crash-safe by a write-ahead log of full page images.
 //
 // Changes are grouped into transactions. A transaction's pages stay in memory
-// until Commit, which appends them to the log and syncs it before it touches
-// the database file. A crash at any point therefore leaves either all of a
-// transaction or none of it: on the next Open, committed transactions that had
-// not fully reached the database file are written there again.
+// until Commit, which appends them to the log and syncs it. They stay in the
+// log, where reads find them, until a checkpoint copies them into the
+// database file. A crash at any point therefore leaves either all of a
+// transaction or none of it: on the next Open, committed transactions still
+// in the log are written to the database file.
 //
-// A DB is meant for one goroutine, and only one transaction can be open at a
-// time. Only one process may have a database open.
+// A read transaction (BeginRead) sees the database as the last commit before
+// it began left it, however many commits follow; the log keeps the older page
+// images it needs until it ends.
+//
+// A DB is meant for one goroutine, and only one write transaction can be open
+// at a time. Only one process may have a database open.
 package db
 
 import (
@@ -32,6 +37,7 @@ const DefaultCheckpointSize = 4 << 20
 var (
 	ErrTxOpen      = errors.New("emberdb: a transaction is already open")
 	ErrTxDone      = errors.New("emberdb: transaction already committed or rolled back")
+	ErrReadOnly    = errors.New("emberdb: read-only transaction")
 	ErrTxAborted   = errors.New("emberdb: transaction aborted by an earlier error; roll it back")
 	ErrFailed      = errors.New("emberdb: database failed after an I/O error; close and reopen it")
 	ErrClosed      = errors.New("emberdb: database is closed")
@@ -59,10 +65,11 @@ type DB struct {
 	pager    *pager.Pager
 	log      *wal.Log
 	pageSize int
-	root     pager.PageID
-	freeHead pager.PageID
-	tx       *Tx   // the open transaction, if any
-	failed   error // set after an I/O error that leaves the files uncertain
+	latest   snapshot       // what the last commit left
+	versions versionIndex   // the page images in the log
+	readers  map[uint64]int // open read transactions per snapshot
+	tx       *Tx            // the open write transaction, if any
+	failed   error          // set after an I/O error that leaves the files uncertain
 	closed   bool
 }
 
@@ -118,7 +125,12 @@ func open(o Options, path string, dbf, walf vfs.File, created bool) (*DB, error)
 	if err != nil {
 		return nil, err
 	}
-	d := &DB{opts: o, pager: p, log: log, pageSize: pageSize, root: m.root, freeHead: m.freeHead}
+	d := &DB{
+		opts: o, pager: p, log: log, pageSize: pageSize,
+		latest:   snapshot{root: m.root, freeHead: m.freeHead, pageCount: p.PageCount()},
+		versions: versionIndex{},
+		readers:  map[uint64]int{},
+	}
 	if p.PageCount() == 0 {
 		if err := d.initialize(); err != nil {
 			return nil, err
@@ -196,8 +208,9 @@ func (d *DB) initialize() error {
 	if err := tx.commit(); err != nil {
 		return err
 	}
-	// A commit that reached the log but not the file still succeeds and only
-	// marks the handle failed; Open must report that instead of returning it.
+	// A commit that reached the log but whose checkpoint failed still
+	// succeeds and only marks the handle failed; Open must report that
+	// instead of returning it.
 	return d.failed
 }
 
@@ -221,7 +234,7 @@ func (d *DB) fail(cause error) error {
 // Put rejects a larger entry with btree.ErrEntryTooLarge.
 func (d *DB) MaxEntrySize() int { return btree.MaxEntrySize(d.pageSize) }
 
-// Begin starts a transaction.
+// Begin starts a write transaction.
 func (d *DB) Begin() (*Tx, error) {
 	if err := d.usable(); err != nil {
 		return nil, err
@@ -233,10 +246,32 @@ func (d *DB) Begin() (*Tx, error) {
 }
 
 func (d *DB) begin() *Tx {
-	pages := &txPages{db: d, dirty: map[pager.PageID]pager.Page{}, pageCount: d.pager.PageCount(), freeHead: d.freeHead}
-	tx := &Tx{db: d, pages: pages, tree: btree.New(pages, d.root)}
+	snap := d.latest
+	pages := &txPages{db: d, seq: snap.seq, dirty: map[pager.PageID]pager.Page{}, pageCount: snap.pageCount, freeHead: snap.freeHead}
+	tx := &Tx{db: d, snap: snap, writable: true, pages: pages, tree: btree.New(pages, snap.root)}
 	d.tx = tx
 	return tx
+}
+
+// BeginRead starts a read transaction. It sees the database as the last
+// commit left it, and later commits do not change what it sees.
+func (d *DB) BeginRead() (*Tx, error) {
+	if err := d.usable(); err != nil {
+		return nil, err
+	}
+	snap := d.latest
+	d.addReader(snap.seq)
+	return &Tx{db: d, snap: snap, tree: btree.New(snapStore{d, snap.seq}, snap.root)}, nil
+}
+
+// View runs fn in a read transaction and ends the transaction afterwards.
+func (d *DB) View(fn func(tx *Tx) error) error {
+	tx, err := d.BeginRead()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return fn(tx)
 }
 
 // Update runs fn in a transaction and commits it if fn returns nil. If fn
@@ -283,48 +318,48 @@ func (d *DB) Delete(key []byte) (bool, error) {
 // Get returns the committed value of key. It works while a transaction is
 // open and does not see that transaction's changes.
 func (d *DB) Get(key []byte) ([]byte, bool, error) {
-	if err := d.usable(); err != nil {
-		return nil, false, err
-	}
-	return d.committedTree().Search(key)
+	var v []byte
+	var found bool
+	err := d.View(func(tx *Tx) error {
+		var err error
+		v, found, err = tx.Get(key)
+		return err
+	})
+	return v, found, err
 }
 
 // Scan calls fn for every committed key in order until fn returns false. fn
 // must not modify the database.
 func (d *DB) Scan(fn func(key, value []byte) bool) error {
-	if err := d.usable(); err != nil {
-		return err
-	}
-	return d.committedTree().Scan(fn)
+	return d.View(func(tx *Tx) error { return tx.Scan(fn) })
 }
 
 // Check verifies the committed database: the structure of the B+tree, and a
 // free list without cycles whose pages are not in the tree.
 func (d *DB) Check() error {
-	if err := d.usable(); err != nil {
-		return err
-	}
-	tree := d.committedTree()
-	if err := tree.Check(); err != nil {
-		return err
-	}
-	inTree := map[pager.PageID]bool{}
-	if err := tree.Pages(func(id pager.PageID) error {
-		inTree[id] = true
-		return nil
-	}); err != nil {
-		return err
-	}
-	return walkFree(readStore{d}, d.freeHead, d.pager.PageCount(), func(id pager.PageID) error {
-		if inTree[id] {
-			return fmt.Errorf("emberdb: page %d is both in the tree and on the free list", id)
+	return d.View(func(tx *Tx) error {
+		if err := tx.tree.Check(); err != nil {
+			return err
 		}
-		return nil
+		inTree := map[pager.PageID]bool{}
+		if err := tx.tree.Pages(func(id pager.PageID) error {
+			inTree[id] = true
+			return nil
+		}); err != nil {
+			return err
+		}
+		return walkFree(snapStore{d, tx.snap.seq}, tx.snap.freeHead, tx.snap.pageCount, func(id pager.PageID) error {
+			if inTree[id] {
+				return fmt.Errorf("emberdb: page %d is both in the tree and on the free list", id)
+			}
+			return nil
+		})
 	})
 }
 
-// Checkpoint makes the database file durable and empties the log. It runs on
-// its own when the log grows past Options.CheckpointSize, and on Close.
+// Checkpoint copies committed pages from the log into the database file and,
+// unless a read transaction still needs older pages, empties the log. It runs
+// on its own when the log grows past Options.CheckpointSize, and on Close.
 func (d *DB) Checkpoint() error {
 	if err := d.usable(); err != nil {
 		return err
@@ -335,18 +370,9 @@ func (d *DB) Checkpoint() error {
 	return nil
 }
 
-// checkpoint makes the database file durable and empties the log.
-func (d *DB) checkpoint() error {
-	if !d.opts.NoSync {
-		if err := d.pager.Sync(); err != nil {
-			return err
-		}
-	}
-	return d.log.Reset(d.pageSize, false)
-}
-
 // Close rolls back an open transaction, checkpoints, and closes the files.
-// After a failure it only closes the files.
+// After a failure it only closes the files. Read transactions still open can
+// no longer read.
 func (d *DB) Close() error {
 	if d.closed {
 		return ErrClosed
@@ -354,6 +380,7 @@ func (d *DB) Close() error {
 	if d.tx != nil {
 		d.tx.finish()
 	}
+	d.readers = map[uint64]int{} // the checkpoint can copy everything now
 	var err error
 	if d.failed == nil {
 		err = d.checkpoint()
@@ -367,22 +394,3 @@ func (d *DB) Close() error {
 	}
 	return err
 }
-
-func (d *DB) committedTree() *btree.Tree {
-	return btree.New(readStore{d}, d.root)
-}
-
-var errReadOnly = errors.New("emberdb: read-only access to committed pages")
-
-// readStore serves the committed database to reads outside a transaction.
-type readStore struct{ d *DB }
-
-func (r readStore) PageSize() int { return r.d.pageSize }
-
-func (r readStore) ReadPage(id pager.PageID) (pager.Page, error) { return r.d.pager.ReadPage(id) }
-
-func (r readStore) WritePage(pager.PageID, pager.Page) error { return errReadOnly }
-
-func (r readStore) AllocatePage() (pager.PageID, error) { return 0, errReadOnly }
-
-func (r readStore) FreePage(pager.PageID) error { return errReadOnly }

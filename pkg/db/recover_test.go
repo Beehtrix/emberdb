@@ -64,7 +64,9 @@ func TestOpenReportsAFailedCreation(t *testing.T) {
 	fs := crashfs.New()
 	boom := errors.New("write failed")
 	fs.FailWhen(isOp(crashfs.OpWrite, memPath), boom)
-	o := Options{PageSize: 128, fs: fs}
+	// A commit leaves its pages in the log; with a checkpoint after every
+	// commit, creating the database writes the file during Open.
+	o := Options{PageSize: 128, CheckpointSize: 1, fs: fs}
 	if d, err := Open(memPath, &o); !errors.Is(err, boom) {
 		t.Fatalf("Open whose first write to the database file failed = (%v, %v), want the write error", d, err)
 	}
@@ -91,11 +93,13 @@ func TestTornWALTailDropsTransaction(t *testing.T) {
 }
 
 func TestApplyErrorAfterDurableCommit(t *testing.T) {
-	d, fs := memDB(t, 128)
+	fs := crashfs.New()
+	// A checkpoint after every commit, so the Put writes the database file.
+	d := openTest(t, fs, memPath, Options{PageSize: 128, CheckpointSize: 1})
 	boom := errors.New("write failed")
 	fs.FailWhen(isOp(crashfs.OpWrite, memPath), boom)
 	if err := d.Put([]byte("a"), []byte("1")); err != nil {
-		t.Fatalf("Put whose write to the database file failed after the log sync = %v, want nil", err)
+		t.Fatalf("Put whose checkpoint failed to write the database file after the log sync = %v, want nil", err)
 	}
 	if _, _, err := d.Get([]byte("a")); !errors.Is(err, ErrFailed) || !errors.Is(err, boom) {
 		t.Fatalf("Get after the failed write = %v, want ErrFailed wrapping the cause", err)

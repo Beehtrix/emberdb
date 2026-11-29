@@ -73,26 +73,28 @@ func assertNoLeaks(t *testing.T, d *DB) {
 
 // leakCheck is assertNoLeaks returning an error, for callers that add context.
 func leakCheck(d *DB) error {
-	count := d.pager.PageCount()
-	owner := map[pager.PageID]string{0: "meta"}
-	claim := func(id pager.PageID, who string) error {
-		if int(id) >= count {
-			return fmt.Errorf("%s page %d is past the end of the file (%d pages)", who, id, count)
+	return d.View(func(tx *Tx) error {
+		count := tx.snap.pageCount
+		owner := map[pager.PageID]string{0: "meta"}
+		claim := func(id pager.PageID, who string) error {
+			if int(id) >= count {
+				return fmt.Errorf("%s page %d is past the end of the database (%d pages)", who, id, count)
+			}
+			if prev, ok := owner[id]; ok {
+				return fmt.Errorf("page %d belongs to both the %s and the %s", id, prev, who)
+			}
+			owner[id] = who
+			return nil
 		}
-		if prev, ok := owner[id]; ok {
-			return fmt.Errorf("page %d belongs to both the %s and the %s", id, prev, who)
+		if err := tx.tree.Pages(func(id pager.PageID) error { return claim(id, "tree") }); err != nil {
+			return err
 		}
-		owner[id] = who
+		if err := walkFree(snapStore{d, tx.snap.seq}, tx.snap.freeHead, count, func(id pager.PageID) error { return claim(id, "free list") }); err != nil {
+			return err
+		}
+		if len(owner) != count {
+			return fmt.Errorf("only %d of %d pages are accounted for: pages leaked", len(owner), count)
+		}
 		return nil
-	}
-	if err := d.committedTree().Pages(func(id pager.PageID) error { return claim(id, "tree") }); err != nil {
-		return err
-	}
-	if err := walkFree(readStore{d}, d.freeHead, count, func(id pager.PageID) error { return claim(id, "free list") }); err != nil {
-		return err
-	}
-	if len(owner) != count {
-		return fmt.Errorf("only %d of %d pages are accounted for: pages leaked", len(owner), count)
-	}
-	return nil
+	})
 }

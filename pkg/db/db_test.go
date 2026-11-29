@@ -107,7 +107,7 @@ func TestRollbackLeavesNoTrace(t *testing.T) {
 	d, _ := memDB(t, 128)
 	defer d.Close()
 	mustPut(t, d, "keep", "1")
-	walBefore, pagesBefore := d.log.Size(), d.pager.PageCount()
+	walBefore, pagesBefore := d.log.Size(), d.latest.pageCount
 	tx, _ := d.Begin()
 	for i := 0; i < 50; i++ {
 		tx.Put([]byte(fmt.Sprintf("k%02d", i)), []byte("v"))
@@ -115,9 +115,9 @@ func TestRollbackLeavesNoTrace(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
-	if d.log.Size() != walBefore || d.pager.PageCount() != pagesBefore {
+	if d.log.Size() != walBefore || d.latest.pageCount != pagesBefore {
 		t.Fatalf("rollback changed the files: WAL %d -> %d bytes, pages %d -> %d",
-			walBefore, d.log.Size(), pagesBefore, d.pager.PageCount())
+			walBefore, d.log.Size(), pagesBefore, d.latest.pageCount)
 	}
 	if got, want := dump(t, d), map[string]string{"keep": "1"}; !sameMap(got, want) {
 		t.Fatalf("after rollback: %v, want %v", got, want)
@@ -291,10 +291,10 @@ func TestFreedPagesAreReused(t *testing.T) {
 	}
 	fill(false)
 	fill(true)
-	pages := d.pager.PageCount()
+	pages := d.latest.pageCount
 	fill(false)
-	if d.pager.PageCount() != pages {
-		t.Fatalf("refilling grew the file from %d to %d pages: freed pages were not reused", pages, d.pager.PageCount())
+	if d.latest.pageCount != pages {
+		t.Fatalf("refilling grew the database from %d to %d pages: freed pages were not reused", pages, d.latest.pageCount)
 	}
 	if err := d.Check(); err != nil {
 		t.Fatalf("Check: %v", err)
@@ -427,6 +427,10 @@ func TestWALSyncErrorFailsDatabase(t *testing.T) {
 func TestReadErrorAbortsTx(t *testing.T) {
 	d, fs := memDB(t, 128)
 	defer d.Close()
+	// Move the pages into the database file, where the failing read happens.
+	if err := d.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
 	boom := errors.New("bad sector")
 	fs.FailWhen(func(op crashfs.Op) bool { return op.Kind == crashfs.OpRead && op.Name == memPath }, boom)
 	tx, _ := d.Begin()

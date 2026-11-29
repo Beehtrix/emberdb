@@ -47,8 +47,10 @@ func copyMap(m map[string]string) map[string]string {
 // runWorkload opens a database on fs and runs the seeded workload until it
 // ends or hits the simulated crash. Any error other than the crash fails the
 // test. Because the random choices do not depend on the crash point, every
-// run performs the same file operations up to its crash.
-func runWorkload(t *testing.T, fs *crashfs.FS, seed int64) crashRun {
+// run performs the same file operations up to its crash. With pin, a read
+// transaction stays open from transaction 10 to 40, so the checkpoints in
+// between cannot empty the log.
+func runWorkload(t *testing.T, fs *crashfs.FS, seed int64, pin bool) crashRun {
 	t.Helper()
 	run := crashRun{acked: map[string]string{}, inFlight: map[string]string{}}
 	crashed := func(err error) bool {
@@ -63,7 +65,18 @@ func runWorkload(t *testing.T, fs *crashfs.FS, seed int64) crashRun {
 		return run
 	}
 	rng := rand.New(rand.NewSource(seed))
+	var reader *Tx
 	for n := 1; n <= crashTxs; n++ {
+		switch {
+		case pin && n == 10:
+			if reader, err = d.BeginRead(); crashed(err) {
+				return run
+			}
+		case pin && n == 40:
+			if crashed(reader.Rollback()) {
+				return run
+			}
+		}
 		tx, err := d.Begin()
 		if crashed(err) {
 			return run
@@ -124,14 +137,20 @@ func checkRecovered(t *testing.T, fs *crashfs.FS, run crashRun, where string) {
 	}
 }
 
-func TestCrashAtEveryOperation(t *testing.T) {
+func TestCrashAtEveryOperation(t *testing.T) { crashAtEveryOperation(t, false) }
+
+// The same with a read transaction open through part of the workload, so
+// that checkpoints stop short of the latest commit.
+func TestCrashAtEveryOperationWithReader(t *testing.T) { crashAtEveryOperation(t, true) }
+
+func crashAtEveryOperation(t *testing.T, pin bool) {
 	seeds, step := 4, 1
 	if testing.Short() {
 		seeds, step = 1, 7
 	}
 	for seed := int64(1); seed <= int64(seeds); seed++ {
 		dry := crashfs.New()
-		final := runWorkload(t, dry, seed)
+		final := runWorkload(t, dry, seed, pin)
 		total := dry.Ops() // before checkRecovered below adds operations of its own
 		resets := 0
 		for _, op := range dry.Log() {
@@ -149,7 +168,7 @@ func TestCrashAtEveryOperation(t *testing.T) {
 		for n := 1; n <= total; n += step {
 			fs := crashfs.New()
 			fs.CrashAfter(n)
-			run := runWorkload(t, fs, seed)
+			run := runWorkload(t, fs, seed, pin)
 			for i, m := range crashModels {
 				m.Seed = int64(n*10 + i)
 				checkRecovered(t, fs.Restart(m), run, fmt.Sprintf("seed %d, crash at op %d of %d, model %d", seed, n, total, i))
@@ -173,11 +192,11 @@ func TestCrashDuringRecovery(t *testing.T) {
 func recoverAfterEveryCrash(t *testing.T, seed int64, every int) {
 	t.Helper()
 	dry := crashfs.New()
-	runWorkload(t, dry, seed)
+	runWorkload(t, dry, seed, false)
 	for n := 1; n <= dry.Ops(); n += every {
 		fs := crashfs.New()
 		fs.CrashAfter(n)
-		run := runWorkload(t, fs, seed)
+		run := runWorkload(t, fs, seed, false)
 		m := crashfs.Model{Unsynced: crashfs.KeepUnsynced, Tear: true, Seed: int64(n)}
 
 		// Count the file operations an uninterrupted Open does on this state.
