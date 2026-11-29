@@ -255,6 +255,7 @@ func countParams(st sql.Stmt) int {
 	case *sql.Delete:
 		visit(s.Where)
 	}
+	// EXPLAIN does not run its statement, so it takes no values.
 	return n
 }
 

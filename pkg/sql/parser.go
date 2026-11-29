@@ -194,6 +194,16 @@ func (p *parser) statement() (Stmt, error) {
 		case "ROLLBACK":
 			p.next()
 			return &Rollback{}, nil
+		case "EXPLAIN":
+			p.next()
+			if p.isKeyword("EXPLAIN") {
+				return nil, p.unexpected("a statement to explain")
+			}
+			inner, err := p.statement()
+			if err != nil {
+				return nil, err
+			}
+			return &Explain{Stmt: inner}, nil
 		}
 	}
 	return nil, p.unexpected("a statement")

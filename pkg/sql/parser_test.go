@@ -203,3 +203,13 @@ func TestParseAll(t *testing.T) {
 		t.Fatalf("error = %v, want %s", err, want)
 	}
 }
+
+func TestParseExplain(t *testing.T) {
+	if got := mustParse(t, "explain select * from t where id = ?"); got != "EXPLAIN SELECT * FROM t WHERE (id = ?)" {
+		t.Fatalf("got %s", got)
+	}
+	want := "line 1, column 9: expected a statement to explain, found keyword EXPLAIN"
+	if got := parseError("EXPLAIN EXPLAIN SELECT 1"); got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}

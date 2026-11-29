@@ -111,6 +111,9 @@ type (
 	Rollback struct{}
 )
 
+// Explain asks how a statement would run instead of running it.
+type Explain struct{ Stmt Stmt }
+
 // IntLit is an integer literal.
 type IntLit struct{ Value int64 }
 
@@ -185,6 +188,7 @@ func (*Delete) stmt()      {}
 func (*Begin) stmt()       {}
 func (*Commit) stmt()      {}
 func (*Rollback) stmt()    {}
+func (*Explain) stmt()     {}
 
 func (*IntLit) expr()    {}
 func (*StrLit) expr()    {}
@@ -292,9 +296,10 @@ func (s *Delete) String() string {
 	return out
 }
 
-func (*Begin) String() string    { return "BEGIN" }
-func (*Commit) String() string   { return "COMMIT" }
-func (*Rollback) String() string { return "ROLLBACK" }
+func (*Begin) String() string     { return "BEGIN" }
+func (*Commit) String() string    { return "COMMIT" }
+func (*Rollback) String() string  { return "ROLLBACK" }
+func (s *Explain) String() string { return "EXPLAIN " + s.Stmt.String() }
 
 func (e *IntLit) String() string    { return strconv.FormatInt(e.Value, 10) }
 func (e *StrLit) String() string    { return "'" + strings.ReplaceAll(e.Value, "'", "''") + "'" }

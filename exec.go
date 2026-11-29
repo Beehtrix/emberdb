@@ -35,8 +35,54 @@ func (x *executor) exec(st sql.Stmt) (*Result, error) {
 		return x.update(s)
 	case *sql.Delete:
 		return x.delete(s)
+	case *sql.Explain:
+		return x.explain(s)
 	}
 	return nil, fmt.Errorf("emberdb: cannot run %T", st)
+}
+
+// explain describes how a statement would reach its rows, without running it.
+func (x *executor) explain(s *sql.Explain) (*Result, error) {
+	var lines []string
+	describe := func(name string, where sql.Expr) (*table, error) {
+		t, err := getTable(x.tx, name)
+		if err == nil {
+			lines = append(lines, chooseAccess(t, where).describe(t))
+		}
+		return t, err
+	}
+	switch st := s.Stmt.(type) {
+	case *sql.Select:
+		if st.From == "" {
+			lines = append(lines, "CONSTANT ROW")
+		} else {
+			t, err := describe(st.From, st.Where)
+			if err != nil {
+				return nil, err
+			}
+			if needsSort(st, t) {
+				lines = append(lines, "SORT")
+			}
+		}
+		if st.Limit != nil {
+			lines = append(lines, "LIMIT")
+		}
+	case *sql.Update:
+		if _, err := describe(st.Table, st.Where); err != nil {
+			return nil, err
+		}
+	case *sql.Delete:
+		if _, err := describe(st.Table, st.Where); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, errors.New("EXPLAIN works for SELECT, UPDATE and DELETE")
+	}
+	res := &Result{Columns: []string{"plan"}}
+	for _, l := range lines {
+		res.Rows = append(res.Rows, []interface{}{l})
+	}
+	return res, nil
 }
 
 func (x *executor) createTable(s *sql.CreateTable) (*Result, error) {
@@ -268,20 +314,91 @@ func (x *executor) scan(t *table, start []byte, fn func(key []byte, row []interf
 }
 
 // rows calls fn for every row of t that the WHERE clause keeps, in key
-// order, until fn returns false.
+// order, until fn returns false. The planner picks which rows to read.
 func (x *executor) rows(t *table, where sql.Expr, fn func(key []byte, row []interface{}) (bool, error)) error {
-	return x.scan(t, tablePrefix(t.id), func(key []byte, row []interface{}) (bool, error) {
+	keep := func(key []byte, row []interface{}) (bool, error) {
 		if where != nil {
 			v, err := eval(where, &env{t: t, row: row, params: x.params})
 			if err != nil {
 				return false, err
 			}
-			if keep, err := truth(v); err != nil || !keep {
+			if ok, err := truth(v); err != nil || !ok {
 				return err == nil, err
 			}
 		}
 		return fn(key, row)
-	})
+	}
+	a := chooseAccess(t, where)
+	constant := &env{params: x.params}
+	switch a.kind {
+	case accessPoint:
+		v, err := eval(a.eq, constant)
+		if err != nil {
+			return err
+		}
+		ok, none := keyValue(t, v)
+		if none {
+			return nil
+		}
+		if !ok {
+			break // the type error comes from the WHERE clause in the scan
+		}
+		key := rowKey(t.id, v)
+		b, found, err := x.tx.Get(key)
+		if err != nil || !found {
+			return err
+		}
+		row, err := decodeRow(b)
+		if err == nil && len(row) != len(t.cols) {
+			err = errBadRow
+		}
+		if err != nil {
+			return err
+		}
+		_, err = keep(key, row)
+		return err
+	case accessRange:
+		var lo, hi interface{}
+		for _, b := range []struct {
+			e   sql.Expr
+			dst *interface{}
+		}{{a.lo, &lo}, {a.hi, &hi}} {
+			if b.e == nil {
+				continue
+			}
+			v, err := eval(b.e, constant)
+			if err != nil {
+				return err
+			}
+			ok, none := keyValue(t, v)
+			if none {
+				return nil
+			}
+			if !ok {
+				return x.scan(t, tablePrefix(t.id), keep)
+			}
+			*b.dst = v
+		}
+		start := tablePrefix(t.id)
+		if lo != nil {
+			start = rowKey(t.id, lo)
+		}
+		return x.scan(t, start, func(key []byte, row []interface{}) (bool, error) {
+			pk := row[t.pk]
+			if lo != nil && !a.loIncl {
+				if c, _ := compareValues(pk, lo); c == 0 {
+					return true, nil
+				}
+			}
+			if hi != nil {
+				if c, _ := compareValues(pk, hi); c > 0 || c == 0 && !a.hiIncl {
+					return false, nil // past the upper bound: no later key can match
+				}
+			}
+			return keep(key, row)
+		})
+	}
+	return x.scan(t, tablePrefix(t.id), keep)
 }
 
 func (x *executor) selectRows(s *sql.Select) (*Result, error) {
@@ -311,7 +428,7 @@ func (x *executor) selectRows(s *sql.Select) (*Result, error) {
 
 	type outRow struct{ vals, keys []interface{} }
 	var out []outRow
-	sorting := len(s.OrderBy) > 0
+	sorting := needsSort(s, t)
 	emit := func(row []interface{}) (bool, error) {
 		en := &env{t: t, row: row, params: x.params}
 		vals, err := project(s, en)

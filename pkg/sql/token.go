@@ -49,7 +49,7 @@ var keywords = map[string]bool{
 	"NULL": true, "IS": true, "PRIMARY": true, "KEY": true, "INTEGER": true,
 	"INT": true, "TEXT": true, "ORDER": true, "BY": true, "ASC": true,
 	"DESC": true, "LIMIT": true, "OFFSET": true, "AS": true, "BEGIN": true,
-	"COMMIT": true, "ROLLBACK": true,
+	"COMMIT": true, "ROLLBACK": true, "EXPLAIN": true,
 }
 
 // operators lists the operator tokens, two-character ones first so that the

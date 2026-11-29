@@ -41,6 +41,7 @@ var validInputs = []string{
 	"BEGIN",
 	"COMMIT;",
 	"ROLLBACK",
+	"EXPLAIN SELECT * FROM t WHERE id = ? ORDER BY id DESC",
 	"SELECT a -- a comment\nFROM t /* another\none */ WHERE b = '--not a comment'",
 }
 
