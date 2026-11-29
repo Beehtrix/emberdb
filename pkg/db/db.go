@@ -217,6 +217,10 @@ func (d *DB) fail(cause error) error {
 	return d.failed
 }
 
+// MaxEntrySize returns how many bytes a key and its value may take together.
+// Put rejects a larger entry with btree.ErrEntryTooLarge.
+func (d *DB) MaxEntrySize() int { return btree.MaxEntrySize(d.pageSize) }
+
 // Begin starts a transaction.
 func (d *DB) Begin() (*Tx, error) {
 	if err := d.usable(); err != nil {

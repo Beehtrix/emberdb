@@ -107,6 +107,12 @@ func (t *Tree) maxEntryBytes() int {
 	return (t.store.PageSize() - headerSize) / 3
 }
 
+// MaxEntrySize returns how many bytes a key and its value may take together
+// in a tree with pages of the given size. Insert rejects anything larger.
+func MaxEntrySize(pageSize int) int {
+	return (pageSize-headerSize)/3 - 4 // each entry also stores two 2-byte lengths
+}
+
 // Insert adds or updates key->value, splitting nodes as needed.
 func (t *Tree) Insert(key, value []byte) error {
 	if n := 2 + len(key) + 2 + len(value); n > t.maxEntryBytes() {

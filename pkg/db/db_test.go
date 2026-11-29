@@ -530,3 +530,18 @@ func TestTxScanFrom(t *testing.T) {
 		t.Fatalf("ScanFrom inside the transaction = %v, want [b bb d]", got)
 	}
 }
+
+func TestMaxEntrySize(t *testing.T) {
+	d, _ := memDB(t, 128)
+	defer d.Close()
+	max := d.MaxEntrySize()
+	if max != (128-7)/3-4 {
+		t.Fatalf("MaxEntrySize = %d", max)
+	}
+	if err := d.Put([]byte("k"), make([]byte, max-1)); err != nil {
+		t.Fatalf("an entry of exactly the limit was rejected: %v", err)
+	}
+	if err := d.Put([]byte("k"), make([]byte, max)); !errors.Is(err, btree.ErrEntryTooLarge) {
+		t.Fatalf("an entry over the limit gave %v", err)
+	}
+}
