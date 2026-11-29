@@ -64,41 +64,86 @@ func (n *node) serialize(pageSize int) (pager.Page, error) {
 	return buf, nil
 }
 
-// deserialize reconstructs a node from a page.
+// deserialize reconstructs a node from a page. Every length is checked against
+// the page, so a damaged or foreign page gives an error instead of a panic.
 func deserialize(buf pager.Page) (*node, error) {
+	if len(buf) < headerSize {
+		return nil, fmt.Errorf("page of %d bytes is shorter than a node header", len(buf))
+	}
 	n := &node{}
 	count := int(binary.LittleEndian.Uint16(buf[1:]))
-	off := headerSize
-	if buf[0] == flagLeaf {
+	r := pageReader{buf: buf, off: headerSize}
+	switch buf[0] {
+	case flagLeaf:
 		n.isLeaf = true
 		n.nextLeaf = pager.PageID(binary.LittleEndian.Uint32(buf[3:]))
 		for i := 0; i < count; i++ {
-			kl := int(binary.LittleEndian.Uint16(buf[off:]))
-			off += 2
-			k := append([]byte(nil), buf[off:off+kl]...)
-			off += kl
-			vl := int(binary.LittleEndian.Uint16(buf[off:]))
-			off += 2
-			v := append([]byte(nil), buf[off:off+vl]...)
-			off += vl
+			k, err := r.bytes16()
+			if err != nil {
+				return nil, err
+			}
+			v, err := r.bytes16()
+			if err != nil {
+				return nil, err
+			}
 			n.keys = append(n.keys, k)
 			n.values = append(n.values, v)
 		}
-	} else {
-		n.isLeaf = false
+	case flagInternal:
 		n.children = append(n.children, pager.PageID(binary.LittleEndian.Uint32(buf[3:])))
 		for i := 0; i < count; i++ {
-			kl := int(binary.LittleEndian.Uint16(buf[off:]))
-			off += 2
-			k := append([]byte(nil), buf[off:off+kl]...)
-			off += kl
-			child := pager.PageID(binary.LittleEndian.Uint32(buf[off:]))
-			off += 4
+			k, err := r.bytes16()
+			if err != nil {
+				return nil, err
+			}
+			child, err := r.uint32()
+			if err != nil {
+				return nil, err
+			}
 			n.keys = append(n.keys, k)
-			n.children = append(n.children, child)
+			n.children = append(n.children, pager.PageID(child))
 		}
+	default:
+		return nil, fmt.Errorf("unknown node type %d", buf[0])
 	}
 	return n, nil
+}
+
+// pageReader reads the fields of a node page in order and fails instead of
+// reading past the end of the page.
+type pageReader struct {
+	buf pager.Page
+	off int
+}
+
+func (r *pageReader) take(n int) ([]byte, error) {
+	if r.off+n > len(r.buf) {
+		return nil, fmt.Errorf("node entry runs past the end of the page")
+	}
+	b := r.buf[r.off : r.off+n]
+	r.off += n
+	return b, nil
+}
+
+// bytes16 reads a 2-byte length followed by that many bytes, and copies them.
+func (r *pageReader) bytes16() ([]byte, error) {
+	l, err := r.take(2)
+	if err != nil {
+		return nil, err
+	}
+	b, err := r.take(int(binary.LittleEndian.Uint16(l)))
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), b...), nil
+}
+
+func (r *pageReader) uint32() (uint32, error) {
+	b, err := r.take(4)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint32(b), nil
 }
 
 // sizeBytes reports the serialized size of the node.

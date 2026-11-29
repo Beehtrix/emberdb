@@ -2,10 +2,44 @@ package btree
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"github.com/retgere5/emberdb/pkg/pager"
 )
+
+func TestDeserializeRejectsUnknownFlag(t *testing.T) {
+	buf := make(pager.Page, 64)
+	buf[0] = 2
+	if _, err := deserialize(buf); err == nil {
+		t.Fatal("deserialize accepted a page with an unknown type byte")
+	}
+}
+
+func TestDeserializeRejectsOverrunningEntry(t *testing.T) {
+	buf := make(pager.Page, 64)
+	buf[0] = flagLeaf
+	binary.LittleEndian.PutUint16(buf[1:], 1)               // one entry
+	binary.LittleEndian.PutUint16(buf[headerSize:], 0xFFFF) // key length far past the page
+	if _, err := deserialize(buf); err == nil {
+		t.Fatal("deserialize accepted a key length that runs past the page")
+	}
+}
+
+func TestDeserializeRejectsTooManyEntries(t *testing.T) {
+	buf := make(pager.Page, 64)
+	buf[0] = flagInternal
+	binary.LittleEndian.PutUint16(buf[1:], 1000)
+	if _, err := deserialize(buf); err == nil {
+		t.Fatal("deserialize accepted 1000 entries in a 64-byte page")
+	}
+}
+
+func TestDeserializeRejectsShortBuffer(t *testing.T) {
+	if _, err := deserialize(make(pager.Page, 3)); err == nil {
+		t.Fatal("deserialize accepted a 3-byte buffer")
+	}
+}
 
 func TestLeafRoundTrip(t *testing.T) {
 	n := &node{
