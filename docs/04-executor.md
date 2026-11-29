@@ -142,7 +142,12 @@ The most important design decision here is a negative one: the plan never
 decides which rows match. It only decides which rows to look at. The executor
 still evaluates the whole WHERE clause on every row the access path yields, so
 a range scan that starts a little early or a point lookup that finds the wrong
-type of value can cost time, but cannot change a result.
+type of value can cost time, but cannot change which rows come back. What a
+plan can change is whether an error shows up at all: in
+`WHERE 1 / 0 = 1 AND id = 999`, a point lookup that finds no row never
+evaluates the division, while a scan does and fails. Databases generally make
+no promise about errors in rows they did not need to read, and emberdb makes
+none either.
 
 That makes the planner easy to test. Writing the key as `(id + 0)` hides it
 from the planner and forces a scan, without changing what the query means. A

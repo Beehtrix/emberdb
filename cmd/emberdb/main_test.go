@@ -95,3 +95,22 @@ func TestShellZeroRowsAndLastStatement(t *testing.T) {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+// The prompts are what the demo in the README shows.
+func TestShellInteractivePrompts(t *testing.T) {
+	d, err := emberdb.Open(filepath.Join(t.TempDir(), "shell.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	var out strings.Builder
+	if err := run(d, strings.NewReader("SELECT 1 AS a;\nSELECT\n2 AS b;\n"), &out, true); err != nil {
+		t.Fatal(err)
+	}
+	want := "emberdb> +---+\n| a |\n+---+\n| 1 |\n+---+\n(1 row)\n" +
+		"emberdb>    ...> +---+\n| b |\n+---+\n| 2 |\n+---+\n(1 row)\n" +
+		"emberdb> "
+	if got := out.String(); got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+}

@@ -12,8 +12,10 @@ import (
 // the rows between the bounds. Anything else scans the whole table.
 //
 // The planner only narrows down which rows to look at. The executor still
-// checks the whole WHERE clause on every row it gets, so a plan can never
-// change a result, only how much work it takes.
+// checks the whole WHERE clause on every row it gets, so a plan never
+// changes which rows come back, only how much work it takes. It can decide
+// whether an expression that fails, such as a division by zero, is evaluated
+// at all, since expressions only see the rows the plan reads.
 
 // Access paths.
 const (
