@@ -15,9 +15,9 @@ const (
 
 // node is the in-memory form of a B+tree page.
 //
-// Leaf:     keys[i] -> values[i]; nextLeaf links leaves left-to-right.
-// Internal: keys are separators; children[i] holds the subtree for the
-//           i-th gap, so len(children) == len(keys)+1.
+// In a leaf, keys[i] maps to values[i] and nextLeaf links the leaves from
+// left to right. In an internal node the keys are separators and children[i]
+// holds the subtree for the i-th gap, so len(children) == len(keys)+1.
 type node struct {
 	isLeaf   bool
 	keys     [][]byte
