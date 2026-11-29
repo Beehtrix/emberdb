@@ -134,7 +134,7 @@ func (tx *Tx) commit() error {
 		frames[i] = wal.Frame{PageID: id, Data: s.dirty[id]}
 	}
 
-	if err := d.log.Append(frames); err != nil {
+	if _, err := d.log.Append(frames); err != nil {
 		return d.fail(err)
 	}
 	// The transaction is durable from here on. If writing it to the database

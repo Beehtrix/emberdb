@@ -120,6 +120,24 @@ func (l *Log) Fresh() bool { return l.valid && l.fresh }
 // Size returns the length of the log in bytes.
 func (l *Log) Size() int64 { return l.end }
 
+// FrameSize returns the length of one frame: its header and a page.
+func (l *Log) FrameSize() int { return FrameHeaderSize + l.pageSize }
+
+// ReadPage returns the page image of the frame that starts at off. Append
+// returns the offset of a transaction's first frame; the others follow it,
+// FrameSize bytes apart.
+func (l *Log) ReadPage(off int64) (pager.Page, error) {
+	p := make(pager.Page, l.pageSize)
+	n, err := l.f.ReadAt(p, off+FrameHeaderSize)
+	if n < len(p) {
+		if err == nil || err == io.EOF {
+			err = fmt.Errorf("wal: no frame at offset %d", off)
+		}
+		return nil, err
+	}
+	return p, nil
+}
+
 // Committed returns the frames of every complete transaction, in log order.
 // Scanning stops at the first frame that is short, damaged, or has another
 // salt; a transaction without its commit frame is left out.
@@ -211,19 +229,20 @@ func (l *Log) nextSalt() (uint64, error) {
 }
 
 // Append writes the frames of one transaction, marks the last one as the
-// commit frame, and syncs. The transaction is durable once Append returns nil.
-func (l *Log) Append(frames []Frame) error {
+// commit frame, and syncs. The transaction is durable once Append returns
+// nil. It returns the offset of the first frame.
+func (l *Log) Append(frames []Frame) (int64, error) {
 	if !l.ready {
-		return errors.New("wal: append before reset")
+		return 0, errors.New("wal: append before reset")
 	}
 	if len(frames) == 0 {
-		return errors.New("wal: empty transaction")
+		return 0, errors.New("wal: empty transaction")
 	}
-	frameSize := FrameHeaderSize + l.pageSize
+	frameSize := l.FrameSize()
 	buf := make([]byte, len(frames)*frameSize)
 	for i, fr := range frames {
 		if len(fr.Data) != l.pageSize {
-			return fmt.Errorf("wal: page %d has %d bytes, want %d", fr.PageID, len(fr.Data), l.pageSize)
+			return 0, fmt.Errorf("wal: page %d has %d bytes, want %d", fr.PageID, len(fr.Data), l.pageSize)
 		}
 		b := buf[i*frameSize : (i+1)*frameSize]
 		binary.LittleEndian.PutUint32(b[0:], uint32(fr.PageID))
@@ -234,14 +253,15 @@ func (l *Log) Append(frames []Frame) error {
 		copy(b[FrameHeaderSize:], fr.Data)
 		binary.LittleEndian.PutUint32(b[16:], frameChecksum(b))
 	}
-	if _, err := l.f.WriteAt(buf, l.end); err != nil {
-		return err
+	first := l.end
+	if _, err := l.f.WriteAt(buf, first); err != nil {
+		return 0, err
 	}
 	if err := l.sync(); err != nil {
-		return err
+		return 0, err
 	}
 	l.end += int64(len(buf))
-	return nil
+	return first, nil
 }
 
 func (l *Log) sync() error {

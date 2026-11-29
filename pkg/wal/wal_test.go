@@ -77,7 +77,7 @@ func sameTxs(a, b [][]int) bool {
 
 func mustAppend(t *testing.T, l *Log, ids ...int) {
 	t.Helper()
-	if err := l.Append(frames(ids...)); err != nil {
+	if _, err := l.Append(frames(ids...)); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 }
@@ -131,6 +131,36 @@ func TestAppendThenCommitted(t *testing.T) {
 	}
 	if got := committedIDs(t, l); !sameTxs(got, [][]int{{1, 2}, {3}}) {
 		t.Fatalf("Committed = %v, want [[1 2] [3]]", got)
+	}
+}
+
+// Append says where each transaction's frames start, so pages can be read
+// back from the log later.
+func TestAppendReturnsOffsets(t *testing.T) {
+	l := openLog(t, crashfs.New(), "db.wal", false)
+	mustReset(t, l, false)
+	first, err := l.Append(frames(1, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := l.Append(frames(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != HeaderSize || second != int64(HeaderSize+2*l.FrameSize()) {
+		t.Fatalf("offsets %d and %d, want %d and %d", first, second, HeaderSize, HeaderSize+2*l.FrameSize())
+	}
+	for i, off := range []int64{first, first + int64(l.FrameSize()), second} {
+		p, err := l.ReadPage(off)
+		if err != nil {
+			t.Fatalf("ReadPage(%d): %v", off, err)
+		}
+		if !bytes.Equal(p, frames(i + 1)[0].Data) {
+			t.Fatalf("ReadPage(%d) does not hold page %d", off, i+1)
+		}
+	}
+	if _, err := l.ReadPage(l.Size()); err == nil {
+		t.Fatal("ReadPage past the end of the log succeeded")
 	}
 }
 
@@ -212,7 +242,7 @@ func TestCorruptHeaderIsEmptyLog(t *testing.T) {
 func TestAppendBeforeResetFails(t *testing.T) {
 	fs, _ := logWith(t, []int{1})
 	l := openLog(t, fs, "db.wal", false)
-	if err := l.Append(frames(2)); err == nil {
+	if _, err := l.Append(frames(2)); err == nil {
 		t.Fatal("Append before Reset in this session should fail")
 	}
 }
