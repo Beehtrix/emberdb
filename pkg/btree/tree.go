@@ -176,7 +176,7 @@ func (t *Tree) insert(id pager.PageID, key, value []byte) (bool, []byte, pager.P
 // splitLeaf splits an overfull leaf into [id | newRight] and returns the
 // separator (first key of the right leaf).
 func (t *Tree) splitLeaf(id pager.PageID, n *node) (bool, []byte, pager.PageID, error) {
-	mid := len(n.keys) / 2
+	mid := leafSplitPoint(n)
 	right := &node{
 		isLeaf:   true,
 		keys:     append([][]byte(nil), n.keys[mid:]...),
@@ -202,7 +202,7 @@ func (t *Tree) splitLeaf(id pager.PageID, n *node) (bool, []byte, pager.PageID, 
 
 // splitInternal splits an overfull internal node, promoting the middle key.
 func (t *Tree) splitInternal(id pager.PageID, n *node) (bool, []byte, pager.PageID, error) {
-	mid := len(n.keys) / 2
+	mid := internalSplitPoint(n)
 	sep := append([]byte(nil), n.keys[mid]...)
 	right := &node{
 		isLeaf:   false,
@@ -222,6 +222,53 @@ func (t *Tree) splitInternal(id pager.PageID, n *node) (bool, []byte, pager.Page
 		return false, nil, 0, err
 	}
 	return true, sep, rightID, nil
+}
+
+// Splits divide a node by bytes, not by entry count. Entries can differ a lot
+// in size, and a node cut in the middle by count can leave the large entries
+// together in a half that does not fit a page. An entry takes at most a third
+// of a page, so dividing the bytes of an overfull node evenly always gives two
+// halves that fit.
+
+// entrySize returns the serialized size of entry i of n.
+func entrySize(n *node, i int) int {
+	if n.isLeaf {
+		return 2 + len(n.keys[i]) + 2 + len(n.values[i])
+	}
+	return 2 + len(n.keys[i]) + 4
+}
+
+// leafSplitPoint returns how many entries of an overfull leaf go to the left
+// half: the boundary between entries that comes closest to half the bytes.
+func leafSplitPoint(n *node) int {
+	total := n.sizeBytes() - headerSize
+	best, bestDiff, left := 1, -1, 0
+	for i := 1; i < len(n.keys); i++ {
+		left += entrySize(n, i-1)
+		diff := 2*left - total
+		if diff < 0 {
+			diff = -diff
+		}
+		if bestDiff < 0 || diff < bestDiff {
+			best, bestDiff = i, diff
+		}
+	}
+	return best
+}
+
+// internalSplitPoint returns the index of the key an overfull internal node
+// promotes: the key whose entry holds the middle byte of the node, so the keys
+// on either side of it take at most half the node each.
+func internalSplitPoint(n *node) int {
+	half := (n.sizeBytes() - headerSize) / 2
+	sum := 0
+	for i := range n.keys {
+		sum += entrySize(n, i)
+		if sum > half {
+			return i
+		}
+	}
+	return len(n.keys) - 1
 }
 
 func insertBytesAt(s [][]byte, i int, v []byte) [][]byte {

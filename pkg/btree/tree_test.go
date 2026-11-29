@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/retgere5/emberdb/pkg/pager"
@@ -608,5 +609,131 @@ func TestInsertRejectsOversizedEntry(t *testing.T) {
 	}
 	if _, found, _ := tr.Search([]byte("k")); found {
 		t.Fatal("the rejected key is present")
+	}
+}
+
+// A leaf of small entries that takes one more large entry must split so that
+// both halves fit. Splitting it in the middle by count would put the large
+// entries together in a right half that is too big for a page.
+func TestInsertSplitsUnevenLeaf(t *testing.T) {
+	tr, s := newTree(t, 64) // entries up to 19 bytes
+	entries := []struct{ k, v string }{
+		{"a", ""}, {"b", ""}, {"c", ""}, // 5 bytes each
+		{"d", strings.Repeat("d", 14)}, // 19 bytes
+		{"f", strings.Repeat("f", 10)}, // 15 bytes
+		{"g", "g"},                     // 6 bytes
+	}
+	for _, e := range entries {
+		if err := tr.Insert([]byte(e.k), []byte(e.v)); err != nil {
+			t.Fatalf("Insert %s: %v", e.k, err)
+		}
+	}
+	// The root leaf now holds 62 bytes; another 19-byte entry overflows it.
+	if err := tr.Insert([]byte("e"), []byte(strings.Repeat("e", 14))); err != nil {
+		t.Fatalf("Insert e: %v", err)
+	}
+	if err := tr.Check(); err != nil {
+		t.Fatal(err)
+	}
+	assertNoLeaks(t, tr, s)
+	for _, k := range []string{"a", "b", "c", "d", "e", "f", "g"} {
+		if _, found, err := tr.Search([]byte(k)); err != nil || !found {
+			t.Fatalf("Search %s: found=%v err=%v", k, found, err)
+		}
+	}
+}
+
+// The same holds for an internal node whose long keys sit together at one end.
+func TestSplitInternalUnevenKeys(t *testing.T) {
+	tr, s := newTree(t, 256) // keys up to 79 bytes
+	long := func(c string) []byte { return []byte(strings.Repeat(c, 79)) }
+	n := &node{keys: [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d"), long("x"), long("y"), long("z")}}
+	for i := 0; i <= len(n.keys); i++ {
+		n.children = append(n.children, pager.PageID(100+i))
+	}
+	wantKeys := append([][]byte(nil), n.keys...)
+	wantChildren := append([]pager.PageID(nil), n.children...)
+	if n.sizeBytes() <= 256 {
+		t.Fatalf("test node is %d bytes; it must overflow the page", n.sizeBytes())
+	}
+
+	id, err := s.AllocatePage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	split, sep, rightID, err := tr.splitInternal(id, n)
+	if err != nil || !split {
+		t.Fatalf("splitInternal = (%v, %v)", split, err)
+	}
+	left, err := tr.loadNode(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := tr.loadNode(rightID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotKeys := append(append(append([][]byte(nil), left.keys...), sep), right.keys...)
+	if fmt.Sprint(gotKeys) != fmt.Sprint(wantKeys) {
+		t.Fatalf("keys after the split = %q, want %q", gotKeys, wantKeys)
+	}
+	gotChildren := append(append([]pager.PageID(nil), left.children...), right.children...)
+	if fmt.Sprint(gotChildren) != fmt.Sprint(wantChildren) {
+		t.Fatalf("children after the split = %v, want %v", gotChildren, wantChildren)
+	}
+}
+
+// Small and large entries mixed in one tree: keys starting with a-e are short
+// with short values, keys starting with f-j are long or carry values that fill
+// a whole entry.
+func TestOracleUnevenEntrySizes(t *testing.T) {
+	for _, page := range []int{64, 128, 256, 4096} {
+		page := page
+		t.Run(fmt.Sprintf("page%d", page), func(t *testing.T) {
+			tr, s := newTree(t, page)
+			max := tr.maxEntryBytes()
+			oracle := map[string]string{}
+			rng := rand.New(rand.NewSource(7))
+			for i := 0; i < 4000; i++ {
+				c1, c2 := byte('a'+rng.Intn(10)), byte('0'+rng.Intn(10))
+				k := []byte{c1, c2}
+				large := c1 >= 'f'
+				if large && rng.Intn(2) == 0 {
+					k = append(k, []byte(strings.Repeat(".", max-6-rng.Intn(3)))...)
+				}
+				if rng.Intn(4) == 0 {
+					if _, err := tr.Delete(k); err != nil {
+						t.Fatalf("op %d: Delete: %v", i, err)
+					}
+					delete(oracle, string(k))
+				} else {
+					v := []byte{byte('A' + rng.Intn(26))}
+					if large {
+						v = []byte(strings.Repeat("V", max-4-len(k)))
+					}
+					if err := tr.Insert(k, v); err != nil {
+						t.Fatalf("op %d: Insert %d+%d bytes: %v", i, len(k), len(v), err)
+					}
+					oracle[string(k)] = string(v)
+				}
+				if i%200 == 0 {
+					if err := tr.Check(); err != nil {
+						t.Fatalf("invariants at op %d: %v", i, err)
+					}
+					assertNoLeaks(t, tr, s)
+				}
+			}
+			for ks, want := range oracle {
+				got, found, err := tr.Search([]byte(ks))
+				if err != nil || !found || string(got) != want {
+					t.Fatalf("Search %q: found=%v err=%v", ks, found, err)
+				}
+			}
+			var count int
+			tr.Scan(func(k, v []byte) bool { count++; return true })
+			if count != len(oracle) {
+				t.Fatalf("scan has %d keys, oracle has %d", count, len(oracle))
+			}
+		})
 	}
 }
