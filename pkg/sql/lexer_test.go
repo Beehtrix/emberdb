@@ -72,9 +72,9 @@ func TestLexUnicode(t *testing.T) {
 	}
 }
 
-// The dot and || are SQL tokens, so the lexer reads them, and the parser
-// can tell what was meant: a qualified name, a decimal number or a string
-// concatenation, none of which emberdb supports yet.
+// The dot and || are SQL tokens, so the lexer reads them. The parser joins
+// strings with ||, and uses the dot to explain that qualified names and
+// decimal numbers are not supported yet.
 func TestLexDotAndConcat(t *testing.T) {
 	if got, want := lex(t, "a.b || 1.5", false), "IDENT:a OP:. IDENT:b OP:|| INT:1 OP:. INT:5 EOF:"; got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)

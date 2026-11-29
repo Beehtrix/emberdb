@@ -30,9 +30,9 @@ DROP TABLE users
 BEGIN; COMMIT; ROLLBACK
 ```
 
-Two types, INTEGER and TEXT. Expressions have the usual arithmetic,
-comparisons, AND, OR, NOT, IS NULL, and `?` placeholders for values that are
-bound when the statement runs. There are no joins, subqueries or aggregate
+Two types, INTEGER and TEXT. Expressions have the usual arithmetic, `||` to
+join strings, comparisons, AND, OR, NOT, IS NULL, and `?` placeholders for
+values that are bound when the statement runs. There are no joins, subqueries or aggregate
 functions. Each of those would be a project of its own, and none of them
 changes how parsing works.
 
@@ -116,7 +116,7 @@ handful of helpers like these, every statement is a page of plain code.
 
 Statements are the easy part. Expressions are where a parser has to think,
 because `1 + 2 * 3` is not `(1 + 2) * 3`. Operators bind with different
-strength, and emberdb uses eight levels, loosest first:
+strength, and emberdb uses nine levels, loosest first:
 
 ```
 level  operators                example
@@ -127,7 +127,8 @@ level  operators                example
 5      = != <> < <= > >=        a = b
 6      + -                      a + b
 7      * / %                    a * b
-8      - (prefix)               -a
+8      ||                       a || b
+9      - (prefix)               -a
 ```
 
 One way to parse this is to write a function per level, each calling the next
@@ -165,7 +166,7 @@ so it stops before the second `-`, which is only at level 6, and returns just
 the same level group to the left.
 
 Prefix operators fit in at the start. `NOT` parses its operand at level 3, so
-`NOT a = b` is `NOT (a = b)`; unary minus parses its operand at level 8, so
+`NOT a = b` is `NOT (a = b)`; unary minus parses its operand at level 9, so
 `-a * b` is `(-a) * b`. `IS NULL` is a postfix operator, checked in the same
 loop as the binary ones.
 
@@ -216,8 +217,9 @@ line 1, column 30: IN is not supported yet
 ```
 
 The lexer reads `.` even though the parser does not accept it: it can then
-tell `users.name` and `1.5` apart and name what each one is. These hints only replace the message of an error the parser
-reports anyway, so they cannot change which statements it accepts. Words like
+tell `users.name` and `1.5` apart and name what each one is. These hints only
+replace the message of an error the parser reports anyway, so they cannot
+change which statements it accepts. Words like
 GROUP and LEFT are not keywords, so a column can still have that name, and
 the tests check both sides: every hint has a case with its exact message, and
 statements that use those words as names must still parse.
