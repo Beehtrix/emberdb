@@ -108,7 +108,7 @@ directly:
 - A simulated file system can lose power at any file operation: writes that
   were not synced are lost, kept, or torn, and a new file vanishes unless its
   directory was synced. Random workloads are crashed at every single
-  operation in turn, 1,219 crash points under five power-loss models, and the
+  operation in turn, 1,220 crash points under five power-loss models, and the
   reopened database must pass an integrity check, leak no pages, and hold
   exactly the last committed state. A second test crashes again during
   recovery.

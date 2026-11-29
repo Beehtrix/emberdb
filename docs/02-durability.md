@@ -259,8 +259,8 @@ the workload from scratch, crashes at that operation, and recovers under each
 of the five models. After every recovery the database must pass `Check`, must
 have no leaked pages, and must hold exactly the state after the last commit
 that returned nil, or the state of the commit that was in progress when the
-crash hit. Four workloads give 1,219 crash points, so a single run recovers from
-6,095 crashes. A second test takes every fifth crash point, crashes again at
+crash hit. Four workloads give 1,220 crash points, so a single run recovers from
+6,100 crashes. A second test takes every fifth crash point, crashes again at
 each operation of the recovery that follows, and checks that the recovery after
 that still gets it right.
 
