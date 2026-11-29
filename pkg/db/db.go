@@ -110,7 +110,7 @@ func open(o Options, path string, dbf, walf vfs.File, created bool) (*DB, error)
 	if err != nil {
 		return nil, err
 	}
-	pageSize, m, err := prepareFiles(dbf, log, o)
+	pageSize, m, err := recoverFiles(dbf, log, o)
 	if err != nil {
 		return nil, err
 	}
@@ -127,43 +127,13 @@ func open(o Options, path string, dbf, walf vfs.File, created bool) (*DB, error)
 	return d, nil
 }
 
-// prepareFiles decides the page size, checks the database file and resets the
-// log so it is ready for new transactions. It returns the meta page of a
-// non-empty file.
-func prepareFiles(dbf vfs.File, log *wal.Log, o Options) (int, meta, error) {
-	size, err := dbf.Size()
-	if err != nil {
-		return 0, meta{}, err
-	}
-	txs, err := log.Committed()
-	if err != nil {
-		return 0, meta{}, err
-	}
-	if len(txs) > 0 {
-		return 0, meta{}, errors.New("emberdb: write-ahead log holds committed transactions and recovery is not implemented yet")
-	}
-	pageSize, err := choosePageSize(dbf, size, log, o.PageSize)
-	if err != nil {
-		return 0, meta{}, err
-	}
-	var m meta
-	if size > 0 {
-		if m, err = readMeta(dbf, pageSize, size); err != nil {
-			return 0, meta{}, err
-		}
-	}
-	if err := log.Reset(pageSize, size == 0); err != nil {
-		return 0, meta{}, err
-	}
-	return pageSize, m, nil
-}
-
-// choosePageSize takes the page size from the log header, then from the meta
-// page, and only for an empty file from the options.
-func choosePageSize(dbf vfs.File, size int64, log *wal.Log, want int) (int, error) {
+// choosePageSize takes the page size from the log when it holds transactions
+// to replay (the meta page may be torn then), otherwise from the meta page,
+// and only for an empty file from the options.
+func choosePageSize(dbf vfs.File, size int64, log *wal.Log, replay bool, want int) (int, error) {
 	pageSize := 0
 	switch {
-	case log.Valid():
+	case replay:
 		pageSize = log.PageSize()
 	case size > 0:
 		b := make([]byte, metaSize)
@@ -342,6 +312,18 @@ func (d *DB) Check() error {
 		}
 		return nil
 	})
+}
+
+// Checkpoint makes the database file durable and empties the log. It runs on
+// its own when the log grows past Options.CheckpointSize, and on Close.
+func (d *DB) Checkpoint() error {
+	if err := d.usable(); err != nil {
+		return err
+	}
+	if err := d.checkpoint(); err != nil {
+		return d.fail(err)
+	}
+	return nil
 }
 
 // checkpoint makes the database file durable and empties the log.

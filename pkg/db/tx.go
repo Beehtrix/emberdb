@@ -140,6 +140,11 @@ func (tx *Tx) commit() error {
 		}
 	}
 	d.root, d.freeHead = root, s.freeHead
+	if d.log.Size() >= d.opts.CheckpointSize {
+		if err := d.checkpoint(); err != nil {
+			d.fail(err)
+		}
+	}
 	return nil
 }
 
