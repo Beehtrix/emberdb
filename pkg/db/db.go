@@ -193,7 +193,12 @@ func (d *DB) initialize() error {
 		return err
 	}
 	tx.tree = tree
-	return tx.commit()
+	if err := tx.commit(); err != nil {
+		return err
+	}
+	// A commit that reached the log but not the file still succeeds and only
+	// marks the handle failed; Open must report that instead of returning it.
+	return d.failed
 }
 
 // usable returns the error every call on a closed or failed database gets.

@@ -60,6 +60,18 @@ func TestReplayAfterCrashBeforeApply(t *testing.T) {
 	}
 }
 
+func TestOpenReportsAFailedCreation(t *testing.T) {
+	fs := crashfs.New()
+	boom := errors.New("write failed")
+	fs.FailWhen(isOp(crashfs.OpWrite, memPath), boom)
+	o := Options{PageSize: 128, fs: fs}
+	if d, err := Open(memPath, &o); !errors.Is(err, boom) {
+		t.Fatalf("Open whose first write to the database file failed = (%v, %v), want the write error", d, err)
+	}
+	// The new database is already durable in the log, so the next open finishes it.
+	reopen(t, fs, map[string]string{}).Close()
+}
+
 func TestTornApplyIsRepaired(t *testing.T) {
 	d, fs := memDB(t, 128)
 	mustPut(t, d, "a", "1")
