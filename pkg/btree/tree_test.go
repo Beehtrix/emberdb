@@ -1,31 +1,125 @@
 package btree
 
 import (
+	"errors"
+	"fmt"
 	"math/rand"
-	"path/filepath"
 	"sort"
 	"testing"
 
 	"github.com/retgere5/emberdb/pkg/pager"
 )
 
-func newTree(t *testing.T, pageSize int) *Tree {
+// memStore is an in-memory PageStore for tests. Ids start at 1 because page 0
+// belongs to the database layer and 0 means "no page" in leaf links. Reading or
+// writing a freed page is an error, so use-after-free shows up in tests.
+type memStore struct {
+	pageSize int
+	pages    map[pager.PageID]pager.Page
+	next     pager.PageID
+	free     map[pager.PageID]bool
+}
+
+func newMemStore(pageSize int) *memStore {
+	return &memStore{
+		pageSize: pageSize,
+		pages:    map[pager.PageID]pager.Page{},
+		next:     1,
+		free:     map[pager.PageID]bool{},
+	}
+}
+
+func (s *memStore) PageSize() int { return s.pageSize }
+
+func (s *memStore) ReadPage(id pager.PageID) (pager.Page, error) {
+	p, ok := s.pages[id]
+	if !ok || s.free[id] {
+		return nil, fmt.Errorf("read of unallocated page %d", id)
+	}
+	return append(pager.Page(nil), p...), nil
+}
+
+func (s *memStore) WritePage(id pager.PageID, data pager.Page) error {
+	if _, ok := s.pages[id]; !ok || s.free[id] {
+		return fmt.Errorf("write to unallocated page %d", id)
+	}
+	if len(data) != s.pageSize {
+		return fmt.Errorf("page data length %d != page size %d", len(data), s.pageSize)
+	}
+	s.pages[id] = append(pager.Page(nil), data...)
+	return nil
+}
+
+// AllocatePage reuses the lowest free id, so tests stay deterministic.
+func (s *memStore) AllocatePage() (pager.PageID, error) {
+	var id pager.PageID
+	for f := range s.free {
+		if id == 0 || f < id {
+			id = f
+		}
+	}
+	if id != 0 {
+		delete(s.free, id)
+	} else {
+		id = s.next
+		s.next++
+	}
+	s.pages[id] = make(pager.Page, s.pageSize)
+	return id, nil
+}
+
+func (s *memStore) FreePage(id pager.PageID) error {
+	if id == 0 {
+		return errors.New("free of page 0")
+	}
+	if _, ok := s.pages[id]; !ok {
+		return fmt.Errorf("free of unknown page %d", id)
+	}
+	if s.free[id] {
+		return fmt.Errorf("double free of page %d", id)
+	}
+	s.free[id] = true
+	return nil
+}
+
+func newTree(t *testing.T, pageSize int) (*Tree, *memStore) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "tree.db")
-	p, err := pager.Open(path, pageSize)
+	s := newMemStore(pageSize)
+	tr, err := Create(s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr, err := Open(p)
-	if err != nil {
-		t.Fatal(err)
+	return tr, s
+}
+
+// assertNoLeaks checks that every allocated page is either reachable from the
+// root or on the free list, and never both.
+func assertNoLeaks(t *testing.T, tr *Tree, s *memStore) {
+	t.Helper()
+	reachable := map[pager.PageID]bool{}
+	if err := tr.Pages(func(id pager.PageID) error {
+		if reachable[id] {
+			return fmt.Errorf("page %d visited twice", id)
+		}
+		reachable[id] = true
+		return nil
+	}); err != nil {
+		t.Fatalf("Pages: %v", err)
 	}
-	t.Cleanup(func() { p.Close() })
-	return tr
+	for id := range reachable {
+		if s.free[id] {
+			t.Fatalf("page %d is both reachable and free", id)
+		}
+	}
+	for id := range s.pages {
+		if !reachable[id] && !s.free[id] {
+			t.Fatalf("page %d leaked: neither reachable nor free", id)
+		}
+	}
 }
 
 func TestInsertSearchSmall(t *testing.T) {
-	tr := newTree(t, 4096)
+	tr, _ := newTree(t, 4096)
 	pairs := map[string]string{"a": "1", "b": "2", "c": "3"}
 	for k, v := range pairs {
 		if err := tr.Insert([]byte(k), []byte(v)); err != nil {
@@ -44,7 +138,7 @@ func TestInsertSearchSmall(t *testing.T) {
 }
 
 func TestInsertUpdatesValue(t *testing.T) {
-	tr := newTree(t, 4096)
+	tr, _ := newTree(t, 4096)
 	tr.Insert([]byte("k"), []byte("v1"))
 	tr.Insert([]byte("k"), []byte("v2"))
 	got, _, _ := tr.Search([]byte("k"))
@@ -54,7 +148,7 @@ func TestInsertUpdatesValue(t *testing.T) {
 }
 
 func TestLeafSplitAndSearch(t *testing.T) {
-	tr := newTree(t, 128) // small page makes a split easy to trigger
+	tr, _ := newTree(t, 128) // small page makes a split easy to trigger
 	keys := []string{"01", "02", "03", "04", "05", "06", "07", "08", "09", "10",
 		"11", "12", "13", "14", "15", "16", "17", "18", "19", "20"}
 	for _, k := range keys {
@@ -76,7 +170,7 @@ func TestLeafSplitAndSearch(t *testing.T) {
 }
 
 func TestMultiLevelSplitAndLeafChain(t *testing.T) {
-	tr := newTree(t, 64) // tiny page -> 3-level tree, exercises splitInternal
+	tr, _ := newTree(t, 64) // tiny page -> 3-level tree, exercises splitInternal
 	const n = 100
 	key := func(i int) []byte {
 		return []byte{'0' + byte(i/100), '0' + byte((i/10)%10), '0' + byte(i%10)}
@@ -140,12 +234,8 @@ func TestMultiLevelSplitAndLeafChain(t *testing.T) {
 	}
 }
 
-func TestScanOrderedAndPersistent(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "scan.db")
-	p, _ := pager.Open(path, 128)
-	tr, _ := Open(p)
-
+func TestScanOrderedAfterReload(t *testing.T) {
+	tr, s := newTree(t, 128)
 	keys := []string{"20", "05", "13", "01", "18", "09", "14", "02", "11", "07",
 		"16", "03", "19", "08", "12", "04", "17", "06", "15", "10"}
 	for _, k := range keys {
@@ -153,16 +243,9 @@ func TestScanOrderedAndPersistent(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	p.Sync()
-	p.Close()
 
-	// Reopen -> persistence.
-	p2, _ := pager.Open(path, 128)
-	defer p2.Close()
-	tr2, err := Open(p2)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Load the tree again from its root page, the way a reopened database does.
+	tr2 := New(s, tr.Root())
 	var got []string
 	if err := tr2.Scan(func(k, v []byte) bool {
 		got = append(got, string(k))
@@ -183,25 +266,25 @@ func TestScanOrderedAndPersistent(t *testing.T) {
 }
 
 func TestInvariantsHoldOnSplitTree(t *testing.T) {
-	tr := newTree(t, 64) // tiny page -> 3-level tree, exercises splitInternal
+	tr, _ := newTree(t, 64) // tiny page -> 3-level tree, exercises splitInternal
 	for i := 0; i < 80; i++ {
 		k := []byte{byte('A' + i/26), byte('a' + i%26)}
 		if err := tr.Insert(k, []byte("v")); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := tr.checkInvariants(); err != nil {
+	if err := tr.Check(); err != nil {
 		t.Fatalf("invariants should hold on a freshly built tree: %v", err)
 	}
 	// An empty tree must also be valid.
-	empty := newTree(t, 64)
-	if err := empty.checkInvariants(); err != nil {
+	empty, _ := newTree(t, 64)
+	if err := empty.Check(); err != nil {
 		t.Fatalf("empty tree invariants: %v", err)
 	}
 }
 
 func TestInvariantsCatchBoundaryViolation(t *testing.T) {
-	tr := newTree(t, 64)
+	tr, _ := newTree(t, 64)
 	// 2-level tree: internal root with leaf children.
 	for i := 0; i < 20; i++ {
 		k := []byte{byte('a' + i/10), byte('0' + i%10)}
@@ -245,13 +328,13 @@ func TestInvariantsCatchBoundaryViolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Flat leaf-chain order is still ascending, so check (d) misses it; the structural check (c) must catch it.
-	if err := tr.checkInvariants(); err == nil {
-		t.Fatal("checkInvariants accepted a key equal to the parent separator in the left child; upper bound must be exclusive")
+	if err := tr.Check(); err == nil {
+		t.Fatal("Check accepted a key equal to the parent separator in the left child; upper bound must be exclusive")
 	}
 }
 
 func TestDeleteBasic(t *testing.T) {
-	tr := newTree(t, 4096)
+	tr, _ := newTree(t, 4096)
 	for _, k := range []string{"a", "b", "c"} {
 		tr.Insert([]byte(k), []byte("v"))
 	}
@@ -271,7 +354,7 @@ func TestDeleteBasic(t *testing.T) {
 }
 
 func TestDeleteWithMergeShrinksTree(t *testing.T) {
-	tr := newTree(t, 64) // tiny page -> 3-level tree, exercises internal merge
+	tr, _ := newTree(t, 64) // tiny page -> 3-level tree, exercises internal merge
 	var keys []string
 	for i := 1; i <= 60; i++ {
 		keys = append(keys, string([]byte{'0' + byte(i/10), '0' + byte(i%10)}))
@@ -284,7 +367,7 @@ func TestDeleteWithMergeShrinksTree(t *testing.T) {
 		if err != nil || !existed {
 			t.Fatalf("Delete %s = (%v,%v)", k, existed, err)
 		}
-		if err := tr.checkInvariants(); err != nil {
+		if err := tr.Check(); err != nil {
 			t.Fatalf("invariants broken after deleting %s: %v", k, err)
 		}
 	}
@@ -296,7 +379,7 @@ func TestDeleteWithMergeShrinksTree(t *testing.T) {
 }
 
 func TestDeleteDescendingRebalancesLeftSiblings(t *testing.T) {
-	tr := newTree(t, 64) // 3-level tree
+	tr, s := newTree(t, 64) // 3-level tree
 	var keys []string
 	for i := 1; i <= 60; i++ {
 		keys = append(keys, string([]byte{'0' + byte(i/10), '0' + byte(i%10)}))
@@ -313,9 +396,10 @@ func TestDeleteDescendingRebalancesLeftSiblings(t *testing.T) {
 		if err != nil || !existed {
 			t.Fatalf("Delete %s = (%v,%v)", k, existed, err)
 		}
-		if err := tr.checkInvariants(); err != nil {
+		if err := tr.Check(); err != nil {
 			t.Fatalf("invariants broken after deleting %s: %v", k, err)
 		}
+		assertNoLeaks(t, tr, s)
 	}
 	var count int
 	tr.Scan(func(k, v []byte) bool { count++; return true })
@@ -325,7 +409,7 @@ func TestDeleteDescendingRebalancesLeftSiblings(t *testing.T) {
 }
 
 func TestOracleRandomOps(t *testing.T) {
-	tr := newTree(t, 64) // tiny page -> heavy splitInternal + internal borrow/merge
+	tr, s := newTree(t, 64) // tiny page -> heavy splitInternal + internal borrow/merge
 	oracle := map[string]string{}
 	rng := rand.New(rand.NewSource(1)) // fixed seed for reproducibility
 
@@ -345,9 +429,10 @@ func TestOracleRandomOps(t *testing.T) {
 			oracle[ks] = string(v)
 		}
 		if i%250 == 0 {
-			if err := tr.checkInvariants(); err != nil {
+			if err := tr.Check(); err != nil {
 				t.Fatalf("invariants broken at op %d: %v", i, err)
 			}
+			assertNoLeaks(t, tr, s)
 		}
 	}
 	for ks, want := range oracle {
@@ -383,7 +468,7 @@ func TestOracleVariableKeySizes(t *testing.T) {
 	for _, cfg := range configs {
 		cfg := cfg
 		t.Run(cfg.name, func(t *testing.T) {
-			tr := newTree(t, cfg.page)
+			tr, s := newTree(t, cfg.page)
 			oracle := map[string]string{}
 			rng := rand.New(rand.NewSource(42))
 			randBytes := func(n int, base byte) []byte {
@@ -409,9 +494,10 @@ func TestOracleVariableKeySizes(t *testing.T) {
 					oracle[ks] = string(vb)
 				}
 				if i%200 == 0 {
-					if err := tr.checkInvariants(); err != nil {
+					if err := tr.Check(); err != nil {
 						t.Fatalf("invariants at op %d: %v", i, err)
 					}
+					assertNoLeaks(t, tr, s)
 				}
 			}
 			for ks, want := range oracle {
@@ -426,5 +512,101 @@ func TestOracleVariableKeySizes(t *testing.T) {
 				t.Fatalf("scan has %d keys, oracle has %d", count, len(oracle))
 			}
 		})
+	}
+}
+
+func TestDeleteFreesMergedPages(t *testing.T) {
+	tr, s := newTree(t, 64)
+	var keys []string
+	for i := 1; i <= 60; i++ {
+		keys = append(keys, fmt.Sprintf("%02d", i))
+	}
+	for _, k := range keys {
+		if err := tr.Insert([]byte(k), []byte("v"+k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, k := range keys {
+		if _, err := tr.Delete([]byte(k)); err != nil {
+			t.Fatalf("Delete %s: %v", k, err)
+		}
+		if err := tr.Check(); err != nil {
+			t.Fatalf("invariants broken after deleting %s: %v", k, err)
+		}
+		assertNoLeaks(t, tr, s)
+	}
+	var reachable int
+	if err := tr.Pages(func(pager.PageID) error { reachable++; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if reachable != 1 {
+		t.Fatalf("empty tree reaches %d pages, want 1", reachable)
+	}
+	if len(s.free) != len(s.pages)-1 {
+		t.Fatalf("%d of %d pages free, want all but the root", len(s.free), len(s.pages))
+	}
+}
+
+func TestPagesVisitsEachReachablePageOnce(t *testing.T) {
+	tr, _ := newTree(t, 64)
+	for i := 0; i < 100; i++ {
+		if err := tr.Insert([]byte(fmt.Sprintf("%03d", i)), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Walk the children by hand to know which pages the tree uses.
+	want := map[pager.PageID]bool{}
+	var walk func(id pager.PageID)
+	walk = func(id pager.PageID) {
+		want[id] = true
+		n, err := tr.loadNode(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !n.isLeaf {
+			for _, c := range n.children {
+				walk(c)
+			}
+		}
+	}
+	walk(tr.Root())
+
+	seen := map[pager.PageID]bool{}
+	var order []pager.PageID
+	if err := tr.Pages(func(id pager.PageID) error {
+		if seen[id] {
+			return fmt.Errorf("page %d visited twice", id)
+		}
+		seen[id] = true
+		order = append(order, id)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if order[0] != tr.Root() {
+		t.Fatalf("first page visited = %d, want root %d", order[0], tr.Root())
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("visited %d pages, tree has %d", len(seen), len(want))
+	}
+	for id := range want {
+		if !seen[id] {
+			t.Fatalf("page %d not visited", id)
+		}
+	}
+}
+
+func TestInsertRejectsOversizedEntry(t *testing.T) {
+	tr, s := newTree(t, 64)
+	before := s.next
+	err := tr.Insert([]byte("k"), make([]byte, 64))
+	if !errors.Is(err, ErrEntryTooLarge) {
+		t.Fatalf("Insert error = %v, want ErrEntryTooLarge", err)
+	}
+	if s.next != before {
+		t.Fatal("a rejected insert allocated a page")
+	}
+	if _, found, _ := tr.Search([]byte("k")); found {
+		t.Fatal("the rejected key is present")
 	}
 }

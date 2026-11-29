@@ -2,76 +2,57 @@ package btree
 
 import (
 	"bytes"
-	"encoding/binary"
+	"errors"
 	"fmt"
 	"sort"
 
 	"github.com/retgere5/emberdb/pkg/pager"
 )
 
-const (
-	metaMagic  = 0xE3B0DB01
-	metaPageID = pager.PageID(0)
-)
+// PageStore is where the tree keeps its pages. The tree never touches page 0
+// and treats page id 0 as "no page" in its leaf links.
+type PageStore interface {
+	PageSize() int
+	ReadPage(id pager.PageID) (pager.Page, error)
+	WritePage(id pager.PageID, data pager.Page) error
+	AllocatePage() (pager.PageID, error)
+	FreePage(id pager.PageID) error
+}
 
-// Tree is a B+tree stored across the pager's pages. Page 0 is the meta page.
+// ErrEntryTooLarge is returned by Insert for a key and value that do not fit
+// the page size. Nothing has been changed when it is returned.
+var ErrEntryTooLarge = errors.New("entry too large")
+
+// Tree is a B+tree stored in the pages of a PageStore. The caller keeps track
+// of the root page id; it changes when the tree grows or shrinks.
 type Tree struct {
-	p      *pager.Pager
+	store  PageStore
 	rootID pager.PageID
 }
 
-// Open initializes a tree over the pager. A fresh file gets a meta page and an
-// empty leaf root; an existing file has its meta read back.
-func Open(p *pager.Pager) (*Tree, error) {
-	t := &Tree{p: p}
-	if p.PageCount() == 0 {
-		if _, err := p.AllocatePage(); err != nil { // page 0 = meta
-			return nil, err
-		}
-		rootID, err := p.AllocatePage() // page 1 = empty leaf root
-		if err != nil {
-			return nil, err
-		}
-		t.rootID = rootID
-		if err := t.storeNode(rootID, &node{isLeaf: true}); err != nil {
-			return nil, err
-		}
-		if err := t.writeMeta(); err != nil {
-			return nil, err
-		}
-		return t, nil
+// Create allocates an empty leaf as the root of a new tree.
+func Create(store PageStore) (*Tree, error) {
+	id, err := store.AllocatePage()
+	if err != nil {
+		return nil, err
 	}
-	if err := t.readMeta(); err != nil {
+	t := &Tree{store: store, rootID: id}
+	if err := t.storeNode(id, &node{isLeaf: true}); err != nil {
 		return nil, err
 	}
 	return t, nil
 }
 
-func (t *Tree) writeMeta() error {
-	buf := make(pager.Page, t.p.PageSize())
-	binary.LittleEndian.PutUint32(buf[0:], metaMagic)
-	binary.LittleEndian.PutUint32(buf[4:], uint32(t.p.PageSize()))
-	binary.LittleEndian.PutUint32(buf[8:], uint32(t.rootID))
-	return t.p.WritePage(metaPageID, buf)
+// New returns the existing tree whose root is the given page.
+func New(store PageStore, root pager.PageID) *Tree {
+	return &Tree{store: store, rootID: root}
 }
 
-func (t *Tree) readMeta() error {
-	buf, err := t.p.ReadPage(metaPageID)
-	if err != nil {
-		return err
-	}
-	if binary.LittleEndian.Uint32(buf[0:]) != metaMagic {
-		return fmt.Errorf("bad magic: not an emberdb file")
-	}
-	if int(binary.LittleEndian.Uint32(buf[4:])) != t.p.PageSize() {
-		return fmt.Errorf("page size mismatch with stored meta")
-	}
-	t.rootID = pager.PageID(binary.LittleEndian.Uint32(buf[8:]))
-	return nil
-}
+// Root returns the page id of the root.
+func (t *Tree) Root() pager.PageID { return t.rootID }
 
 func (t *Tree) loadNode(id pager.PageID) (*node, error) {
-	buf, err := t.p.ReadPage(id)
+	buf, err := t.store.ReadPage(id)
 	if err != nil {
 		return nil, err
 	}
@@ -79,11 +60,11 @@ func (t *Tree) loadNode(id pager.PageID) (*node, error) {
 }
 
 func (t *Tree) storeNode(id pager.PageID, n *node) error {
-	buf, err := n.serialize(t.p.PageSize())
+	buf, err := n.serialize(t.store.PageSize())
 	if err != nil {
 		return err
 	}
-	return t.p.WritePage(id, buf)
+	return t.store.WritePage(id, buf)
 }
 
 // leafSearch returns the index where key is or should be inserted.
@@ -123,13 +104,13 @@ func (t *Tree) Search(key []byte) ([]byte, bool, error) {
 
 // maxEntryBytes is the largest a single entry may be, so at least 3 fit per page.
 func (t *Tree) maxEntryBytes() int {
-	return (t.p.PageSize() - headerSize) / 3
+	return (t.store.PageSize() - headerSize) / 3
 }
 
 // Insert adds or updates key->value, splitting nodes as needed.
 func (t *Tree) Insert(key, value []byte) error {
-	if 2+len(key)+2+len(value) > t.maxEntryBytes() {
-		return fmt.Errorf("entry too large: %d bytes (max %d)", 2+len(key)+2+len(value), t.maxEntryBytes())
+	if n := 2 + len(key) + 2 + len(value); n > t.maxEntryBytes() {
+		return fmt.Errorf("%w: %d bytes (max %d)", ErrEntryTooLarge, n, t.maxEntryBytes())
 	}
 	split, sepKey, rightID, err := t.insert(t.rootID, key, value)
 	if err != nil {
@@ -141,7 +122,7 @@ func (t *Tree) Insert(key, value []byte) error {
 			keys:     [][]byte{sepKey},
 			children: []pager.PageID{t.rootID, rightID},
 		}
-		newRootID, err := t.p.AllocatePage()
+		newRootID, err := t.store.AllocatePage()
 		if err != nil {
 			return err
 		}
@@ -149,7 +130,6 @@ func (t *Tree) Insert(key, value []byte) error {
 			return err
 		}
 		t.rootID = newRootID
-		return t.writeMeta()
 	}
 	return nil
 }
@@ -170,7 +150,7 @@ func (t *Tree) insert(id pager.PageID, key, value []byte) (bool, []byte, pager.P
 			n.keys = insertBytesAt(n.keys, i, key)
 			n.values = insertBytesAt(n.values, i, value)
 		}
-		if n.sizeBytes() <= t.p.PageSize() {
+		if n.sizeBytes() <= t.store.PageSize() {
 			return false, nil, 0, t.storeNode(id, n)
 		}
 		return t.splitLeaf(id, n)
@@ -187,7 +167,7 @@ func (t *Tree) insert(id pager.PageID, key, value []byte) (bool, []byte, pager.P
 	// Place the separator and the new right child into this internal node.
 	n.keys = insertBytesAt(n.keys, ci, sepKey)
 	n.children = insertChildAt(n.children, ci+1, rightID)
-	if n.sizeBytes() <= t.p.PageSize() {
+	if n.sizeBytes() <= t.store.PageSize() {
 		return false, nil, 0, t.storeNode(id, n)
 	}
 	return t.splitInternal(id, n)
@@ -203,7 +183,7 @@ func (t *Tree) splitLeaf(id pager.PageID, n *node) (bool, []byte, pager.PageID, 
 		values:   append([][]byte(nil), n.values[mid:]...),
 		nextLeaf: n.nextLeaf,
 	}
-	rightID, err := t.p.AllocatePage()
+	rightID, err := t.store.AllocatePage()
 	if err != nil {
 		return false, nil, 0, err
 	}
@@ -229,7 +209,7 @@ func (t *Tree) splitInternal(id pager.PageID, n *node) (bool, []byte, pager.Page
 		keys:     append([][]byte(nil), n.keys[mid+1:]...),
 		children: append([]pager.PageID(nil), n.children[mid+1:]...),
 	}
-	rightID, err := t.p.AllocatePage()
+	rightID, err := t.store.AllocatePage()
 	if err != nil {
 		return false, nil, 0, err
 	}
@@ -306,8 +286,9 @@ func (t *Tree) Delete(key []byte) (bool, error) {
 		return true, err
 	}
 	if !root.isLeaf && len(root.keys) == 0 {
-		t.rootID = root.children[0] // old root page is leaked (no free list in phase 1)
-		if err := t.writeMeta(); err != nil {
+		old := t.rootID
+		t.rootID = root.children[0]
+		if err := t.store.FreePage(old); err != nil {
 			return true, err
 		}
 	}
@@ -338,7 +319,7 @@ func (t *Tree) del(id pager.PageID, key []byte) (bool, error) {
 	if err != nil {
 		return true, err
 	}
-	if child.sizeBytes() >= t.p.PageSize()/2 {
+	if child.sizeBytes() >= t.store.PageSize()/2 {
 		return true, nil // no underflow
 	}
 	if err := t.rebalance(n, ci); err != nil {
@@ -357,7 +338,7 @@ func (t *Tree) rebalance(parent *node, ci int) error {
 	if err != nil {
 		return err
 	}
-	pageSize := t.p.PageSize()
+	pageSize := t.store.PageSize()
 
 	// Prefer a merge that fits within a page.
 	if ci > 0 {
@@ -367,8 +348,11 @@ func (t *Tree) rebalance(parent *node, ci int) error {
 			return err
 		}
 		if mergedSizeBytes(left, child, parent.keys[ci-1]) <= pageSize {
-			t.mergeInto(parent, ci-1, left, child) // child page is leaked
-			return t.storeNode(leftID, left)
+			t.mergeInto(parent, ci-1, left, child)
+			if err := t.storeNode(leftID, left); err != nil {
+				return err
+			}
+			return t.store.FreePage(childID)
 		}
 	}
 	if ci < len(parent.children)-1 {
@@ -378,8 +362,11 @@ func (t *Tree) rebalance(parent *node, ci int) error {
 			return err
 		}
 		if mergedSizeBytes(child, right, parent.keys[ci]) <= pageSize {
-			t.mergeInto(parent, ci, child, right) // right page is leaked
-			return t.storeNode(childID, child)
+			t.mergeInto(parent, ci, child, right)
+			if err := t.storeNode(childID, child); err != nil {
+				return err
+			}
+			return t.store.FreePage(rightID)
 		}
 	}
 
@@ -520,8 +507,33 @@ func (t *Tree) storeMany(m map[pager.PageID]*node) error {
 	return nil
 }
 
-// checkInvariants verifies structural correctness; used by tests.
-func (t *Tree) checkInvariants() error {
+// Pages calls fn once for every page reachable from the root, root first.
+func (t *Tree) Pages(fn func(id pager.PageID) error) error {
+	return t.pages(t.rootID, fn)
+}
+
+func (t *Tree) pages(id pager.PageID, fn func(id pager.PageID) error) error {
+	if err := fn(id); err != nil {
+		return err
+	}
+	n, err := t.loadNode(id)
+	if err != nil {
+		return err
+	}
+	if n.isLeaf {
+		return nil
+	}
+	for _, c := range n.children {
+		if err := t.pages(c, fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Check verifies the tree's structure: key order and bounds in every node,
+// child counts, equal leaf depth, and a globally ordered leaf chain.
+func (t *Tree) Check() error {
 	if _, err := t.checkNode(t.rootID, nil, nil, true); err != nil {
 		return err
 	}
