@@ -15,7 +15,3 @@
 .idea/
 .vscode/
 *.swp
-
-# local working notes, not part of the project
-docs/superpowers/
-.superpowers/
