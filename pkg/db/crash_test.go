@@ -48,7 +48,7 @@ func copyMap(m map[string]string) map[string]string {
 // ends or hits the simulated crash. Any error other than the crash fails the
 // test. Because the random choices do not depend on the crash point, every
 // run performs the same file operations up to its crash.
-func runWorkload(t *testing.T, fs *crashfs.FS) crashRun {
+func runWorkload(t *testing.T, fs *crashfs.FS, seed int64) crashRun {
 	t.Helper()
 	run := crashRun{acked: map[string]string{}, inFlight: map[string]string{}}
 	crashed := func(err error) bool {
@@ -62,7 +62,7 @@ func runWorkload(t *testing.T, fs *crashfs.FS) crashRun {
 	if crashed(err) {
 		return run
 	}
-	rng := rand.New(rand.NewSource(1))
+	rng := rand.New(rand.NewSource(seed))
 	for n := 1; n <= crashTxs; n++ {
 		tx, err := d.Begin()
 		if crashed(err) {
@@ -125,55 +125,66 @@ func checkRecovered(t *testing.T, fs *crashfs.FS, run crashRun, where string) {
 }
 
 func TestCrashAtEveryOperation(t *testing.T) {
-	dry := crashfs.New()
-	final := runWorkload(t, dry)
-	total := dry.Ops() // before checkRecovered below adds operations of its own
-	resets := 0
-	for _, op := range dry.Log() {
-		if op.Kind == crashfs.OpTruncate && op.Name == walPath {
-			resets++
-		}
-	}
-	// One reset at open and one at close; the rest are automatic checkpoints.
-	if resets < 4 {
-		t.Fatalf("the workload reset the log %d times; checkpoints are not exercised", resets)
-	}
-	t.Logf("%d crash points, %d log resets", total, resets)
-	checkRecovered(t, dry, final, "no crash")
-
-	step := 1
+	seeds, step := 4, 1
 	if testing.Short() {
-		step = 7
+		seeds, step = 1, 7
 	}
-	for n := 1; n <= total; n += step {
-		fs := crashfs.New()
-		fs.CrashAfter(n)
-		run := runWorkload(t, fs)
-		for i, m := range crashModels {
-			m.Seed = int64(n*10 + i)
-			checkRecovered(t, fs.Restart(m), run, fmt.Sprintf("crash at op %d of %d, model %d", n, total, i))
+	for seed := int64(1); seed <= int64(seeds); seed++ {
+		dry := crashfs.New()
+		final := runWorkload(t, dry, seed)
+		total := dry.Ops() // before checkRecovered below adds operations of its own
+		resets := 0
+		for _, op := range dry.Log() {
+			if op.Kind == crashfs.OpTruncate && op.Name == walPath {
+				resets++
+			}
+		}
+		// One reset at open and one at close; the rest are automatic checkpoints.
+		if resets < 4 {
+			t.Fatalf("seed %d: the workload reset the log %d times; checkpoints are not exercised", seed, resets)
+		}
+		t.Logf("seed %d: %d crash points, %d log resets", seed, total, resets)
+		checkRecovered(t, dry, final, fmt.Sprintf("seed %d, no crash", seed))
+
+		for n := 1; n <= total; n += step {
+			fs := crashfs.New()
+			fs.CrashAfter(n)
+			run := runWorkload(t, fs, seed)
+			for i, m := range crashModels {
+				m.Seed = int64(n*10 + i)
+				checkRecovered(t, fs.Restart(m), run, fmt.Sprintf("seed %d, crash at op %d of %d, model %d", seed, n, total, i))
+			}
 		}
 	}
 }
 
 func TestCrashDuringRecovery(t *testing.T) {
-	dry := crashfs.New()
-	runWorkload(t, dry)
-	every := 5
+	seeds, every := 2, 5
 	if testing.Short() {
-		every = 15
+		seeds, every = 1, 15
 	}
+	for seed := int64(1); seed <= int64(seeds); seed++ {
+		recoverAfterEveryCrash(t, seed, every)
+	}
+}
+
+// recoverAfterEveryCrash crashes the workload at every few operations, then
+// crashes again at every operation of the recovery that follows.
+func recoverAfterEveryCrash(t *testing.T, seed int64, every int) {
+	t.Helper()
+	dry := crashfs.New()
+	runWorkload(t, dry, seed)
 	for n := 1; n <= dry.Ops(); n += every {
 		fs := crashfs.New()
 		fs.CrashAfter(n)
-		run := runWorkload(t, fs)
+		run := runWorkload(t, fs, seed)
 		m := crashfs.Model{Unsynced: crashfs.KeepUnsynced, Tear: true, Seed: int64(n)}
 
 		// Count the file operations an uninterrupted Open does on this state.
 		probe := fs.Restart(m)
 		d, err := Open(memPath, crashOptions(probe))
 		if err != nil {
-			t.Fatalf("crash at op %d: Open: %v", n, err)
+			t.Fatalf("seed %d, crash at op %d: Open: %v", seed, n, err)
 		}
 		openOps := probe.Ops()
 		d.Close()
@@ -182,13 +193,13 @@ func TestCrashDuringRecovery(t *testing.T) {
 			r := fs.Restart(m)
 			r.CrashAfter(k)
 			if _, err := Open(memPath, crashOptions(r)); !errors.Is(err, crashfs.ErrCrashed) {
-				t.Fatalf("crash at op %d, then at op %d of Open: Open = %v, want ErrCrashed", n, k, err)
+				t.Fatalf("seed %d, crash at op %d, then at op %d of Open: Open = %v, want ErrCrashed", seed, n, k, err)
 			}
 			second := crashfs.Model{Unsynced: crashfs.LoseUnsynced}
 			if k%2 == 1 {
 				second = crashfs.Model{Unsynced: crashfs.KeepUnsynced, Tear: true, Seed: int64(k)}
 			}
-			checkRecovered(t, r.Restart(second), run, fmt.Sprintf("crash at op %d, then at op %d of recovery", n, k))
+			checkRecovered(t, r.Restart(second), run, fmt.Sprintf("seed %d, crash at op %d, then at op %d of recovery", seed, n, k))
 		}
 	}
 }
