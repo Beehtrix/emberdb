@@ -9,6 +9,9 @@ import (
 // the fuzz corpus both use them.
 var validInputs = []string{
 	"SELECT 'a' || 'b' = 'ab'",
+	"CREATE TABLE If NOT Exists t (a INTEGER)",
+	"DROP TABLE IF EXISTS t",
+	"CREATE TABLE if (a INTEGER)",
 	"SELECT 1 + 2 * 3",
 	"SELECT (1 + 2) * 3",
 	"SELECT 1 - 2 - 3",

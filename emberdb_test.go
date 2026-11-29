@@ -332,6 +332,37 @@ func TestTransactions(t *testing.T) {
 	}
 }
 
+func TestConditionalDDL(t *testing.T) {
+	d, _ := openSQL(t)
+	mustExec(t, d, "CREATE TABLE IF NOT EXISTS t (a INTEGER)")
+	mustExec(t, d, "INSERT INTO t VALUES (42)")
+	mustExec(t, d, "CREATE TABLE IF NOT EXISTS t (different TEXT)")
+	mustExec(t, d, "DROP TABLE IF EXISTS absent")
+	if got := query(t, d, "SELECT a FROM t"); got != "42" {
+		t.Fatalf("original rows after repeated create: %s", got)
+	}
+
+	c := d.Conn()
+	defer c.Close()
+	mustExec(t, c, "BEGIN")
+	mustExec(t, c, "CREATE TABLE IF NOT EXISTS t (different TEXT)")
+	mustExec(t, c, "CREATE TABLE IF NOT EXISTS ephemeral (a INTEGER)")
+	mustExec(t, c, "DROP TABLE IF EXISTS absent")
+	mustExec(t, c, "DROP TABLE IF EXISTS t")
+	if got := execErr(c, "SELECT * FROM t"); got != "no such table: t" {
+		t.Fatalf("dropped table visible during transaction: %s", got)
+	}
+	mustExec(t, c, "ROLLBACK")
+	if got := query(t, d, "SELECT a FROM t"); got != "42" {
+		t.Fatalf("original rows after rollback: %s", got)
+	}
+	if got := execErr(d, "SELECT * FROM ephemeral"); got != "no such table: ephemeral" {
+		t.Fatalf("new table survived rollback: %s", got)
+	}
+	mustExec(t, d, "CREATE TABLE if (a INTEGER)")
+	mustExec(t, d, "DROP TABLE if")
+}
+
 func TestRowTooLarge(t *testing.T) {
 	d, _ := openSQL(t)
 	mustExec(t, d, "CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT)")
