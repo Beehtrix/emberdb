@@ -350,3 +350,10 @@ func TestOrderBy(t *testing.T) {
 		}
 	}
 }
+
+func TestParameterCountMessage(t *testing.T) {
+	d, _ := openSQL(t)
+	if got := execErr(d, "SELECT ?"); got != "statement needs 1 parameter, got 0" {
+		t.Fatalf("got %s", got)
+	}
+}

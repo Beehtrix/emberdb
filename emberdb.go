@@ -181,7 +181,11 @@ func (d *DB) run(st sql.Stmt, params []interface{}) (*Result, error) {
 // converts the values to int64, string or nil.
 func bindParams(st sql.Stmt, args []interface{}) ([]interface{}, error) {
 	if n := countParams(st); n != len(args) {
-		return nil, fmt.Errorf("statement needs %d parameters, got %d", n, len(args))
+		noun := "parameters"
+		if n == 1 {
+			noun = "parameter"
+		}
+		return nil, fmt.Errorf("statement needs %d %s, got %d", n, noun, len(args))
 	}
 	params := make([]interface{}, len(args))
 	for i, a := range args {
