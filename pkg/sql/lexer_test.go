@@ -72,6 +72,15 @@ func TestLexUnicode(t *testing.T) {
 	}
 }
 
+// The dot and || are SQL tokens, so the lexer reads them, and the parser
+// can tell what was meant: a qualified name, a decimal number or a string
+// concatenation, none of which emberdb supports yet.
+func TestLexDotAndConcat(t *testing.T) {
+	if got, want := lex(t, "a.b || 1.5", false), "IDENT:a OP:. IDENT:b OP:|| INT:1 OP:. INT:5 EOF:"; got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
 func TestLexErrors(t *testing.T) {
 	cases := []struct{ src, want string }{
 		{"SELECT 'abc", "line 1, column 8: unterminated string"},
@@ -82,6 +91,7 @@ func TestLexErrors(t *testing.T) {
 		{"SELECT 12abc", "line 1, column 8: invalid number"},
 		{"SELECT !", "line 1, column 8: unexpected character '!'"},
 		{"SELECT @", "line 1, column 8: unexpected character '@'"},
+		{"SELECT 1 | 2", "line 1, column 10: unexpected character '|'"},
 		{"SELECT\n  'abc", "line 2, column 3: unterminated string"},
 	}
 	for _, c := range cases {

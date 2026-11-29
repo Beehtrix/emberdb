@@ -53,10 +53,11 @@ var keywords = map[string]bool{
 }
 
 // operators lists the operator tokens, two-character ones first so that the
-// lexer takes the longest match.
+// lexer takes the longest match. The parser accepts neither "||" nor ".", but
+// reading them lets it explain that they are not supported yet.
 var operators = []string{
-	"!=", "<>", "<=", ">=",
-	"(", ")", ",", ";", "*", "=", "<", ">", "+", "-", "/", "%",
+	"!=", "<>", "<=", ">=", "||",
+	"(", ")", ",", ";", "*", "=", "<", ">", "+", "-", "/", "%", ".",
 }
 
 // Error is a syntax error at a position in the SQL text.

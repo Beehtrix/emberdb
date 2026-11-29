@@ -34,11 +34,10 @@ func Parse(src string) (Stmt, error) {
 	}
 	semicolon := p.acceptOp(";")
 	if t := p.peek(); t.Kind != TokEOF {
-		hint := ""
 		if semicolon {
-			hint = " (use ParseAll for several statements)"
+			return nil, p.errorAt(t, "expected end of statement, found %s (use ParseAll for several statements)", describe(t))
 		}
-		return nil, p.errorAt(t, "expected end of statement, found %s%s", describe(t), hint)
+		return nil, p.unexpected("end of statement")
 	}
 	return s, nil
 }
@@ -132,8 +131,12 @@ func (p *parser) errorAt(t Token, format string, args ...interface{}) error {
 	return &Error{Line: t.Line, Col: t.Col, Msg: fmt.Sprintf(format, args...)}
 }
 
-// unexpected reports that the next token is not the expected one.
+// unexpected reports that the next token is not the expected one, or, when
+// the token starts SQL that emberdb does not support, says that instead.
 func (p *parser) unexpected(expected string) error {
+	if t, msg := p.hint(); msg != "" {
+		return p.errorAt(t, "%s", msg)
+	}
 	t := p.peek()
 	return p.errorAt(t, "expected %s, found %s", expected, describe(t))
 }
@@ -162,6 +165,9 @@ func (p *parser) name(what string) (string, error) {
 		return t.Text, nil
 	}
 	if t.Kind == TokKeyword {
+		if at, msg := p.hint(); msg != "" {
+			return "", p.errorAt(at, "%s", msg)
+		}
 		return "", p.errorAt(t, "expected %s, found keyword %s (write %q to use it as a name)",
 			what, t.Text, strings.ToLower(t.Text))
 	}
@@ -403,6 +409,9 @@ func (p *parser) selectStmt() (Stmt, error) {
 			return nil, p.errorAt(p.peek(), "SELECT * cannot be combined with other result columns")
 		}
 	} else {
+		if t := p.peek(); t.is(TokIdent, "distinct") && p.startsResult(1) {
+			return nil, p.errorAt(t, "DISTINCT is not supported yet")
+		}
 		for {
 			item := SelectItem{}
 			if item.Expr, err = p.expr(); err != nil {
@@ -458,6 +467,27 @@ func (p *parser) selectStmt() (Stmt, error) {
 		}
 	}
 	return s, nil
+}
+
+// startsResult reports whether the token i places ahead begins a result
+// column. DISTINCT is not a keyword, so it reads as a column named distinct,
+// which is fine before a comma, AS, FROM or an operator. Before the start of
+// another result column, it can only have been meant as DISTINCT.
+func (p *parser) startsResult(i int) bool {
+	switch t := p.at(i); t.Kind {
+	case TokIdent, TokInt, TokString, TokParam:
+		return true
+	case TokKeyword:
+		return t.Text == "NULL" || t.Text == "NOT"
+	case TokOp:
+		if t.Text == "(" {
+			return true
+		}
+		// SELECT DISTINCT * FROM t, but not SELECT distinct * 2 FROM t
+		after := p.at(i + 1)
+		return t.Text == "*" && (after.Kind == TokEOF || after.is(TokKeyword, "FROM") || after.is(TokOp, ";") || after.is(TokOp, ","))
+	}
+	return false
 }
 
 // where reads an optional WHERE clause; it returns nil when there is none.
@@ -601,6 +631,9 @@ func (p *parser) primary() (Expr, int, error) {
 		return &Param{Index: p.params}, 0, nil
 	case t.Kind == TokIdent:
 		p.next()
+		if p.isOp("(") {
+			return nil, 0, p.errorAt(t, "functions such as %s are not supported yet", strings.ToUpper(t.Text))
+		}
 		return &ColumnRef{Name: t.Text}, 0, nil
 	case p.acceptKeyword("NULL"):
 		return &NullLit{}, 0, nil

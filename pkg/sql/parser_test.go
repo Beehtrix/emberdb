@@ -144,7 +144,7 @@ func TestParseStatementErrors(t *testing.T) {
 		{"CREATE TABLE t (a FLOAT)", "line 1, column 19: expected INTEGER or TEXT, found float"},
 		{"CREATE TABLE t (a INT NOT NULL NOT NULL)", "line 1, column 32: duplicate NOT NULL"},
 		{"CREATE TABLE t (a INT PRIMARY KEY PRIMARY KEY)", "line 1, column 35: duplicate PRIMARY KEY"},
-		{"CREATE INDEX i ON t (a)", "line 1, column 8: expected TABLE, found index"},
+		{"CREATE INDEX i ON t (a)", "line 1, column 8: CREATE INDEX is not supported yet"},
 		{"INSERT INTO t () VALUES (1)", "line 1, column 16: expected a column name, found )"},
 		{"INSERT INTO t VALUES ()", "line 1, column 23: expected an expression, found )"},
 		{"INSERT INTO t (a) VALUES (1", "line 1, column 28: expected ), found end of input"},
@@ -156,6 +156,74 @@ func TestParseStatementErrors(t *testing.T) {
 	for _, c := range cases {
 		if got := parseError(c.in); got != c.want {
 			t.Errorf("%s\n got  %s\n want %s", c.in, got, c.want)
+		}
+	}
+}
+
+// SQL that emberdb does not support yet gets an error that says so, pointing
+// at where the unsupported part starts.
+func TestParseUnsupported(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"SELECT COUNT(*) FROM t", "line 1, column 8: functions such as COUNT are not supported yet"},
+		{"SELECT a FROM t WHERE length(a) > 3", "line 1, column 23: functions such as LENGTH are not supported yet"},
+		{"INSERT INTO t VALUES (lower('A'))", "line 1, column 23: functions such as LOWER are not supported yet"},
+		{"SELECT DISTINCT a FROM t", "line 1, column 8: DISTINCT is not supported yet"},
+		{"SELECT DISTINCT * FROM t", "line 1, column 8: DISTINCT is not supported yet"},
+		{"SELECT a FROM t GROUP BY a", "line 1, column 17: GROUP BY is not supported yet"},
+		{"SELECT a FROM t HAVING a > 1", "line 1, column 17: HAVING is not supported yet"},
+		{"SELECT * FROM a JOIN b ON a.id = b.id", "line 1, column 17: joins are not supported yet"},
+		{"SELECT * FROM a LEFT OUTER JOIN b", "line 1, column 17: joins are not supported yet"},
+		{"SELECT * FROM a, b", "line 1, column 16: joins are not supported yet"},
+		{"SELECT * FROM users u", "line 1, column 21: table aliases are not supported yet"},
+		{"SELECT * FROM users AS u", "line 1, column 21: table aliases are not supported yet"},
+		{"SELECT * FROM users u JOIN orders o ON u.id = o.user_id", "line 1, column 23: joins are not supported yet"},
+		{"SELECT a FROM t UNION SELECT b FROM u", "line 1, column 17: UNION is not supported yet"},
+		{"SELECT * FROM t WHERE id IN (1, 2)", "line 1, column 26: IN is not supported yet"},
+		{"SELECT * FROM t WHERE id NOT IN (1, 2)", "line 1, column 26: NOT IN is not supported yet"},
+		{"SELECT * FROM t WHERE v LIKE 'a%'", "line 1, column 25: LIKE is not supported yet"},
+		{"SELECT * FROM t WHERE a BETWEEN 1 AND 2", "line 1, column 25: BETWEEN is not supported yet"},
+		{"SELECT 'a' || 'b'", "line 1, column 12: the || operator is not supported yet"},
+		{"SELECT u.name FROM u", "line 1, column 8: qualified names such as u.name are not supported yet"},
+		{"SELECT 1.5", "line 1, column 8: decimal numbers are not supported, only integers"},
+		{"SELECT .5", "line 1, column 8: decimal numbers are not supported, only integers"},
+		{"CREATE TABLE IF NOT EXISTS t (a INTEGER)", "line 1, column 14: IF NOT EXISTS is not supported yet"},
+		{"DROP TABLE IF EXISTS t", "line 1, column 12: IF EXISTS is not supported yet"},
+		{"CREATE UNIQUE INDEX i ON t (a)", "line 1, column 8: CREATE UNIQUE INDEX is not supported yet"},
+		{"CREATE VIEW v AS SELECT 1", "line 1, column 8: CREATE VIEW is not supported yet"},
+		{"DROP INDEX i", "line 1, column 6: DROP INDEX is not supported yet"},
+		{"ALTER TABLE t ADD COLUMN b TEXT", "line 1, column 1: ALTER TABLE is not supported yet"},
+		{"WITH x AS (SELECT 1) SELECT * FROM x", "line 1, column 1: WITH is not supported yet"},
+		{"TRUNCATE TABLE t", "line 1, column 1: TRUNCATE is not supported; use DELETE FROM to empty a table"},
+		{"REPLACE INTO t VALUES (1)", "line 1, column 1: REPLACE is not supported yet"},
+		{"INSERT OR REPLACE INTO t VALUES (1)", "line 1, column 8: INSERT OR REPLACE is not supported yet"},
+		{"INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING", "line 1, column 26: ON CONFLICT is not supported yet"},
+		{"DELETE FROM t WHERE a = 1 RETURNING *", "line 1, column 27: RETURNING is not supported yet"},
+		{"CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT)",
+			"line 1, column 40: AUTOINCREMENT is not needed: an INTEGER PRIMARY KEY is numbered automatically"},
+		{"CREATE TABLE t (a TEXT DEFAULT 'x')", "line 1, column 24: DEFAULT is not supported yet"},
+		{"CREATE TABLE t (a TEXT UNIQUE)", "line 1, column 24: UNIQUE is not supported yet"},
+		{"CREATE TABLE t (a INTEGER REFERENCES u)", "line 1, column 27: REFERENCES is not supported yet"},
+		{"CREATE TABLE t (a INTEGER, UNIQUE (a))", "line 1, column 28: UNIQUE is not supported yet"},
+		{"CREATE TABLE t (a INTEGER, CHECK (a > 0))", "line 1, column 28: CHECK is not supported yet"},
+		{"CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES u)", "line 1, column 28: FOREIGN KEY is not supported yet"},
+		{"CREATE TABLE t (a INTEGER, PRIMARY KEY (a))",
+			"line 1, column 28: a separate PRIMARY KEY (...) is not supported yet; write PRIMARY KEY after the column's type"},
+		{"SELECT a FROM t ORDER BY a COLLATE nocase", "line 1, column 28: COLLATE is not supported yet"},
+		{"EXPLAIN SELECT COUNT(*) FROM t", "line 1, column 16: functions such as COUNT are not supported yet"},
+	}
+	for _, c := range cases {
+		if got := parseError(c.in); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.in, got, c.want)
+		}
+	}
+	// A script stops at the same place.
+	for _, c := range []struct{ in, want string }{
+		{"SELECT a FROM t GROUP BY a; SELECT 1", "line 1, column 17: GROUP BY is not supported yet"},
+		{"DROP TABLE IF EXISTS t;", "line 1, column 12: IF EXISTS is not supported yet"},
+	} {
+		_, err := ParseAll(c.in)
+		if err == nil || err.Error() != c.want {
+			t.Errorf("ParseAll(%q) error = %v, want %q", c.in, err, c.want)
 		}
 	}
 }

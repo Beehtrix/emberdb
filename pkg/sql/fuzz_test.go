@@ -43,6 +43,14 @@ var validInputs = []string{
 	"ROLLBACK",
 	"EXPLAIN SELECT * FROM t WHERE id = ? ORDER BY id DESC",
 	"SELECT a -- a comment\nFROM t /* another\none */ WHERE b = '--not a comment'",
+	// Words that start SQL emberdb does not support are still fine as names.
+	"SELECT distinct FROM t",
+	"SELECT distinct - 1, distinct * 2, distinct AS d FROM t",
+	"SELECT group, left, right, in, like, between, having, union FROM t WHERE left < right",
+	"CREATE TABLE if (default INTEGER, unique TEXT, check TEXT, index INTEGER, foreign TEXT)",
+	"DROP TABLE if",
+	"UPDATE t SET in = 1, like = 2 WHERE on = conflict",
+	"INSERT INTO join (outer, exists) VALUES (1, 2)",
 }
 
 func TestRoundTrip(t *testing.T) {

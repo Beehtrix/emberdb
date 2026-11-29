@@ -203,6 +203,26 @@ name, so it gets a hint of its own. A parser that just says "syntax error"
 leaves the user to find the problem; one that says where and what usually
 saves them the search.
 
+The second most common is SQL from another database. People type what they
+know, and when parsing stops at something emberdb does not have yet, the
+error says so instead of naming a token:
+
+```
+SELECT COUNT(*) FROM users
+line 1, column 8: functions such as COUNT are not supported yet
+
+SELECT * FROM users WHERE id IN (1, 2)
+line 1, column 30: IN is not supported yet
+```
+
+The lexer reads `.` and `||` for the same reason, although the parser accepts
+neither: it can then tell `users.name`, `1.5` and `'a' || 'b'` apart and name
+what each one is. These hints only replace the message of an error the parser
+reports anyway, so they cannot change which statements it accepts. Words like
+GROUP and LEFT are not keywords, so a column can still have that name, and
+the tests check both sides: every hint has a case with its exact message, and
+statements that use those words as names must still parse.
+
 ## Printing the tree back
 
 Every node of the tree can print itself as SQL. Expressions are printed with
