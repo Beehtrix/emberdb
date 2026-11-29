@@ -151,11 +151,12 @@ func Verify(d *db.DB) (uint64, error) {
 // returns, so KillWriter can tell a writer that stopped on its own.
 const WriterFailed = 3
 
-// KillWriter starts cmd, a process running RunWriter, kills it after the
-// given time, and returns the last transfer it acknowledged (0 if none). The
-// acks are read to the end of the pipe, which comes only after the process is
-// gone, so none is missed.
-func KillWriter(cmd *exec.Cmd, after time.Duration) (uint64, error) {
+// KillWriter starts cmd, a process running RunWriter on a database that
+// holds transfers up to done, and kills it after the given time. It returns
+// the last transfer acknowledged: the last one the writer reported, or done
+// if it was killed before it reported any. The reports are read to the end
+// of the pipe, which comes only after the process is gone, so none is missed.
+func KillWriter(cmd *exec.Cmd, after time.Duration, done uint64) (uint64, error) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -167,7 +168,7 @@ func KillWriter(cmd *exec.Cmd, after time.Duration) (uint64, error) {
 	}
 	acks := make(chan uint64, 1)
 	go func() {
-		var last uint64
+		last := done
 		sc := bufio.NewScanner(stdout)
 		for sc.Scan() {
 			var n uint64

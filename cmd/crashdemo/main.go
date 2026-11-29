@@ -48,35 +48,38 @@ func run() int {
 	}
 
 	fmt.Printf("crashdemo: %d accounts holding %d in total, database %s\n", bank.Accounts, bank.Total, *path)
+	// Transfers already in the database count as acknowledged.
+	done, err := verify(*path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	rng := rand.New(rand.NewSource(*seed))
 	for round := 1; round <= *rounds; round++ {
 		after := time.Duration(100+rng.Intn(400)) * time.Millisecond
-		acked, err := bank.KillWriter(exec.Command(exe, "-child", "-db", *path), after)
+		acked, err := bank.KillWriter(exec.Command(exe, "-child", "-db", *path), after, done)
 		if err == nil {
-			err = checkRound(*path, acked, round)
+			done, err = verify(*path)
+		}
+		if err == nil && done != acked && done != acked+1 {
+			err = fmt.Errorf("recovered %d transfers, but %d were acknowledged", done, acked)
 		}
 		if err != nil {
 			fmt.Printf("round %d: FAILED: %v\n", round, err)
 			return 1
 		}
+		fmt.Printf("round %d: killed after %d commits -> recovered %d, check ok, total %d ok\n", round, acked, done, bank.Total)
 	}
 	return 0
 }
 
-// checkRound reopens the database after a kill and checks what recovery kept.
-func checkRound(path string, acked uint64, round int) error {
+// verify opens the database, which runs recovery, checks it with
+// bank.Verify, and returns the last transfer it holds.
+func verify(path string) (uint64, error) {
 	d, err := db.Open(path, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer d.Close()
-	recovered, err := bank.Verify(d)
-	if err != nil {
-		return err
-	}
-	if recovered != acked && recovered != acked+1 {
-		return fmt.Errorf("recovered %d transfers, but %d were acknowledged", recovered, acked)
-	}
-	fmt.Printf("round %d: killed after %d commits -> recovered %d, check ok, total %d ok\n", round, acked, recovered, bank.Total)
-	return nil
+	return bank.Verify(d)
 }
