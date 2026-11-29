@@ -1,0 +1,90 @@
+package db
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/retgere5/emberdb/internal/crashfs"
+	"github.com/retgere5/emberdb/pkg/pager"
+	"github.com/retgere5/emberdb/pkg/vfs"
+)
+
+// memPath is the database path used on in-memory file systems.
+const memPath = "test.db"
+
+// openTest opens path on fs with o and fails the test on error.
+func openTest(t *testing.T, fs vfs.FS, path string, o Options) *DB {
+	t.Helper()
+	o.fs = fs
+	d, err := Open(path, &o)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return d
+}
+
+// memDB opens a new database on a fresh in-memory file system.
+func memDB(t *testing.T, pageSize int) (*DB, *crashfs.FS) {
+	t.Helper()
+	fs := crashfs.New()
+	return openTest(t, fs, memPath, Options{PageSize: pageSize}), fs
+}
+
+func mustPut(t *testing.T, d *DB, k, v string) {
+	t.Helper()
+	if err := d.Put([]byte(k), []byte(v)); err != nil {
+		t.Fatalf("Put %s: %v", k, err)
+	}
+}
+
+// dump returns every committed key and value.
+func dump(t *testing.T, d *DB) map[string]string {
+	t.Helper()
+	m := map[string]string{}
+	if err := d.Scan(func(k, v []byte) bool {
+		m[string(k)] = string(v)
+		return true
+	}); err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	return m
+}
+
+func sameMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if w, ok := b[k]; !ok || w != v {
+			return false
+		}
+	}
+	return true
+}
+
+// assertNoLeaks checks that every page of the file is exactly one of: the
+// meta page, a page of the tree, or a page on the free list.
+func assertNoLeaks(t *testing.T, d *DB) {
+	t.Helper()
+	count := d.pager.PageCount()
+	owner := map[pager.PageID]string{0: "meta"}
+	claim := func(id pager.PageID, who string) error {
+		if int(id) >= count {
+			return fmt.Errorf("%s page %d is past the end of the file (%d pages)", who, id, count)
+		}
+		if prev, ok := owner[id]; ok {
+			return fmt.Errorf("page %d belongs to both the %s and the %s", id, prev, who)
+		}
+		owner[id] = who
+		return nil
+	}
+	if err := d.committedTree().Pages(func(id pager.PageID) error { return claim(id, "tree") }); err != nil {
+		t.Fatal(err)
+	}
+	if err := walkFree(readStore{d}, d.freeHead, count, func(id pager.PageID) error { return claim(id, "free list") }); err != nil {
+		t.Fatal(err)
+	}
+	if len(owner) != count {
+		t.Fatalf("only %d of %d pages are accounted for: pages leaked", len(owner), count)
+	}
+}
