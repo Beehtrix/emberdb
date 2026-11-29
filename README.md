@@ -1,25 +1,30 @@
 # emberdb
 
-An embedded relational database written from scratch in Go, built to be read as
-much as run. Each layer (the pager, the B+tree, the write-ahead log, the SQL
-frontend) is small enough to hold in your head and comes with the tests that
-pin its behaviour down.
+[![CI](https://github.com/retgere5/emberdb/actions/workflows/ci.yml/badge.svg)](https://github.com/retgere5/emberdb/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/retgere5/emberdb.svg)](https://pkg.go.dev/github.com/retgere5/emberdb)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-This is phase two: durability. On top of the phase one storage engine, a
-page-based file with a B+tree, emberdb now has transactions and a write-ahead
-log. Kill the process or lose power at any moment, and the next open finds
-every committed transaction and nothing of the ones that were not.
+A crash-safe embedded database, written from scratch in Go and built to be
+read as much as run. A B+tree in a single file, a write-ahead log,
+transactions, and a test suite that crashes the database at every single file
+operation to prove that recovery works. No dependencies outside the standard
+library. SQL is next.
 
-## What works today
+![A writer process is killed three times; each time recovery keeps every acknowledged transfer and the money still adds up.](docs/crashdemo.svg)
 
-- Transactions: `Begin`, any number of `Put`, `Get`, `Delete` and `Scan`, then
-  `Commit` or `Rollback`
-- Crash safety: a write-ahead log of full page images, synced on every commit
-- Recovery on open: committed transactions that had not fully reached the
-  database file are written there again
-- Checkpoints that keep the log small, and a free list that reuses the pages
-  deletes give back
-- Files written by phase one open as they are
+## How it works
+
+Each phase comes with an article that walks through the code:
+
+1. [Pages and a B+tree](docs/01-storage.md): the file format, search, splits
+   and deletes, and a split bug that hid for months.
+2. [Surviving a crash](docs/02-durability.md): the write-ahead log, commit and
+   recovery, what to do when fsync fails, and the crash simulator that tests
+   all of it.
+
+## Use it
+
+    go get github.com/retgere5/emberdb
 
 The API lives in `pkg/db`:
 
@@ -38,6 +43,17 @@ The API lives in `pkg/db`:
     })
 
     balance, found, err := d.Get([]byte("alice"))
+
+## What works today
+
+- Transactions: `Begin`, any number of `Put`, `Get`, `Delete` and `Scan`, then
+  `Commit` or `Rollback`
+- Crash safety: a write-ahead log of full page images, synced on every commit
+- Recovery on open: committed transactions that had not fully reached the
+  database file are written there again
+- Checkpoints that keep the log small, and a free list that reuses the pages
+  deletes give back
+- Files written by phase one open as they are
 
 ## Guarantees and assumptions
 
@@ -68,33 +84,46 @@ The first runs workloads of random transactions on an in-memory file system
 that can simulate a power loss at any file operation: writes that were not
 synced are lost, kept, or torn, and a new file vanishes unless its directory
 was synced. The test crashes the workload at every single operation in turn,
-reopens the database, and requires that it passes an integrity check, has no
-leaked pages, and holds exactly the last committed state (or the commit that
-was in flight). It also crashes a second time in the middle of recovery.
+1,219 crash points under five power-loss models, reopens the database, and
+requires that it passes an integrity check, has no leaked pages, and holds
+exactly the last committed state (or the commit that was in flight). It also
+crashes a second time in the middle of recovery.
 
-The second runs a real writer process and kills it at random moments.
-
-## See it
+The second runs a real writer process and kills it at random moments. The demo
+at the top of this page does the same:
 
     go run ./cmd/crashdemo
 
-The demo moves money between ten bank accounts, one transaction per transfer.
-It kills the writer at a random moment, reopens the database, and checks that
-every acknowledged transfer is there and that the money still adds up:
+It moves money between ten bank accounts, one transaction per transfer, kills
+the writer, reopens the database, and checks that every acknowledged transfer
+is there and that the money still adds up. A kill can land after a transfer
+reached the log but before the writer reported it, so recovery may find one
+more transfer than was acknowledged.
 
-    round 1: killed after 812 commits -> recovered 812, check ok, total 10000 ok
-    round 2: killed after 1329 commits -> recovered 1330, check ok, total 10000 ok
+## Roadmap
 
-A kill can land after a transfer reached the log but before the writer
-reported it, so recovery may find one more transfer than was acknowledged.
+- [x] Phase 1: pager and B+tree
+- [x] Phase 2: write-ahead log, transactions and crash recovery
+- [ ] Phase 3: SQL frontend (lexer, parser, AST)
+- [ ] Phase 4: query planner and executor (`CREATE TABLE`, `INSERT`, `SELECT ... WHERE`, `DELETE`)
+- [ ] Phase 5: concurrent transactions with MVCC
+- [ ] Phase 6: SQL injection seen from the parser, parameterized queries, isolation
 
 ## Deliberately out of scope (for now)
 
 - No server; this is embedded, like SQLite
-- No SQL yet; that is a later phase
+- No SQL yet; that is the next phase
 - No concurrent transactions or snapshot reads; those come with MVCC
 - The file never shrinks: freed pages are reused, not returned
+- No overflow pages: a key and value together can take up to a third of a page
 - No query optimizer, no joins, no rich types
+
+## Contributing
+
+Bug reports, questions and pull requests are welcome. Issues labelled
+[good first issue](https://github.com/retgere5/emberdb/labels/good%20first%20issue)
+are a good place to start, and [CONTRIBUTING.md](CONTRIBUTING.md) explains how
+to run the tests and what a change needs.
 
 ## Layout
 
@@ -106,14 +135,11 @@ reported it, so recovery may find one more transfer than was acknowledged.
     internal/crashfs   in-memory file system that simulates crashes, for tests
     internal/bank      bank transfer workload for the kill test and the demo
     cmd/crashdemo      kill-and-recover demo
+    docs               one article per phase
 
 ## Running the tests
 
     go test ./... -race
-
-## Status
-
-Phase 2 of a staged build. Each phase is documented as it lands.
 
 ## License
 
