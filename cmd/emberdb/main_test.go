@@ -16,7 +16,7 @@ func runScript(t *testing.T, script string) string {
 	}
 	defer d.Close()
 	var out strings.Builder
-	if err := run(d, strings.NewReader(script), &out, false); err != nil {
+	if err := run(d.Conn(), strings.NewReader(script), &out, false); err != nil {
 		t.Fatal(err)
 	}
 	return out.String()
@@ -117,7 +117,7 @@ func TestShellInteractivePrompts(t *testing.T) {
 	}
 	defer d.Close()
 	var out strings.Builder
-	if err := run(d, strings.NewReader("SELECT 1 AS a;\nSELECT\n2 AS b;\n"), &out, true); err != nil {
+	if err := run(d.Conn(), strings.NewReader("SELECT 1 AS a;\nSELECT\n2 AS b;\n"), &out, true); err != nil {
 		t.Fatal(err)
 	}
 	want := "emberdb> +---+\n| a |\n+---+\n| 1 |\n+---+\n(1 row)\n" +

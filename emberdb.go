@@ -12,8 +12,16 @@
 //	res, err := d.Exec("SELECT id, name FROM items WHERE id >= ?", 1)
 //
 // Statements are parsed by package sql and run on the transactions of
-// package db. Each statement runs in a transaction of its own unless BEGIN
-// has opened one. A DB is meant for one goroutine at a time.
+// package db. A DB is safe for concurrent use, and each statement run
+// through it is a transaction of its own: a SELECT reads a snapshot and
+// never waits, and statements that write take turns. A transaction that
+// spans several statements runs on a Conn, a session for one goroutine:
+//
+//	c := d.Conn()
+//	defer c.Close()
+//	_, err = c.Exec("BEGIN")
+//	_, err = c.Exec("UPDATE items SET name = ? WHERE id = ?", "desk lamp", 1)
+//	_, err = c.Exec("COMMIT")
 package emberdb
 
 import (
@@ -25,11 +33,25 @@ import (
 	"github.com/retgere5/emberdb/pkg/sql"
 )
 
-// DB is an open database.
+// DB is an open database. It is safe for concurrent use by many goroutines.
 type DB struct {
 	kv *db.DB
-	tx *db.Tx // the transaction BEGIN opened, if any
 }
+
+var (
+	// ErrConflict is the error of a statement that writes in a transaction
+	// that began before another transaction committed: what it read may be
+	// out of date. Roll the transaction back and run it again.
+	ErrConflict = db.ErrConflict
+	// ErrBusy is the error of a statement that waited too long for another
+	// write transaction to end.
+	ErrBusy = db.ErrBusy
+)
+
+var (
+	errNeedConn   = errors.New("BEGIN, COMMIT and ROLLBACK need a Conn: use DB.Conn")
+	errScriptOpen = errors.New("the script ended inside a transaction, which was rolled back")
+)
 
 // Result is what a statement gives back: the columns and rows of a SELECT,
 // or the number of rows an INSERT, UPDATE or DELETE changed. Values are nil
@@ -49,14 +71,12 @@ func Open(path string) (*DB, error) {
 	return &DB{kv: kv}, nil
 }
 
-// Close rolls back an open transaction and closes the database.
-func (d *DB) Close() error {
-	d.tx = nil // closing the store rolls it back
-	return d.kv.Close()
-}
+// Close closes the database. A transaction still open on a Conn is not
+// committed.
+func (d *DB) Close() error { return d.kv.Close() }
 
-// Exec runs one statement. Each ? in it takes the next value from args: an
-// integer, a string, or nil for NULL.
+// Exec runs one statement in a transaction of its own. Each ? in it takes
+// the next value from args: an integer, a string, or nil for NULL.
 func (d *DB) Exec(query string, args ...interface{}) (*Result, error) {
 	st, err := sql.Parse(query)
 	if err != nil {
@@ -70,28 +90,28 @@ func (d *DB) Exec(query string, args ...interface{}) (*Result, error) {
 }
 
 // ExecScript runs statements separated by semicolons, which take no
-// parameters. It stops at the first error; the statements before it keep
-// their effect.
+// parameters, on a Conn of its own, so BEGIN and COMMIT work inside it. It
+// stops at the first error; the statements before it keep their effect. A
+// transaction the script leaves open is rolled back, and that is an error.
 func (d *DB) ExecScript(script string) error {
-	stmts, err := sql.ParseAll(script)
-	if err != nil {
-		return err
+	c := d.Conn()
+	err := c.ExecScript(script)
+	if c.tx != nil && err == nil {
+		err = errScriptOpen
 	}
-	for _, st := range stmts {
-		if _, err := bindParams(st, nil); err != nil {
-			return err
-		}
-		if _, err := d.run(st, nil); err != nil {
-			return err
-		}
-	}
-	return nil
+	c.Close()
+	return err
 }
 
 // Tables returns the names of the tables, sorted.
-func (d *DB) Tables() ([]string, error) {
+func (d *DB) Tables() ([]string, error) { return tableNames(d.kv.View) }
+
+// Schema returns the CREATE TABLE statement of a table.
+func (d *DB) Schema(name string) (string, error) { return tableSchema(d.kv.View, name) }
+
+func tableNames(read func(func(tx *db.Tx) error) error) ([]string, error) {
 	var names []string
-	err := d.read(func(tx *db.Tx) error {
+	err := read(func(tx *db.Tx) error {
 		tables, err := listTables(tx)
 		for _, t := range tables {
 			names = append(names, t.name)
@@ -101,10 +121,9 @@ func (d *DB) Tables() ([]string, error) {
 	return names, err
 }
 
-// Schema returns the CREATE TABLE statement of a table.
-func (d *DB) Schema(name string) (string, error) {
+func tableSchema(read func(func(tx *db.Tx) error) error, name string) (string, error) {
 	var s string
-	err := d.read(func(tx *db.Tx) error {
+	err := read(func(tx *db.Tx) error {
 		t, err := getTable(tx, name)
 		if err == nil {
 			s = t.createSQL()
@@ -114,51 +133,22 @@ func (d *DB) Schema(name string) (string, error) {
 	return s, err
 }
 
-// read runs fn in the open transaction, or in a new one that is rolled back
-// afterwards.
-func (d *DB) read(fn func(tx *db.Tx) error) error {
-	if d.tx != nil {
-		return fn(d.tx)
-	}
-	tx, err := d.kv.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	return fn(tx)
-}
-
-// run runs a statement in the open transaction, or in one of its own that
-// is committed if the statement succeeds.
+// run runs a statement in a transaction of its own: a read transaction for
+// one that only reads, a write transaction committed if the statement
+// succeeds for one that writes.
 func (d *DB) run(st sql.Stmt, params []interface{}) (*Result, error) {
 	switch st.(type) {
-	case *sql.Begin:
-		if d.tx != nil {
-			return nil, errors.New("a transaction is already open")
-		}
-		tx, err := d.kv.Begin()
+	case *sql.Begin, *sql.Commit, *sql.Rollback:
+		return nil, errNeedConn
+	}
+	x := &executor{params: params, maxEntry: d.kv.MaxEntrySize()}
+	if !writes(st) {
+		tx, err := d.kv.BeginRead()
 		if err != nil {
 			return nil, err
 		}
-		d.tx = tx
-		return &Result{}, nil
-	case *sql.Commit, *sql.Rollback:
-		if d.tx == nil {
-			return nil, errors.New("no transaction is open")
-		}
-		tx := d.tx
-		d.tx = nil
-		if _, ok := st.(*sql.Commit); ok {
-			return &Result{}, tx.Commit()
-		}
-		return &Result{}, tx.Rollback()
-	}
-	x := &executor{params: params, maxEntry: d.kv.MaxEntrySize()}
-	if d.tx != nil {
-		// A statement checks everything before it writes, so one that fails
-		// leaves the transaction as it was. An error from storage aborts
-		// the transaction instead, and it has to be rolled back.
-		x.tx = d.tx
+		defer tx.Rollback()
+		x.tx = tx
 		return x.exec(st)
 	}
 	tx, err := d.kv.Begin()
@@ -172,9 +162,19 @@ func (d *DB) run(st sql.Stmt, params []interface{}) (*Result, error) {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
+		tx.Rollback() // a commit that stopped early still holds the writer role
 		return nil, err
 	}
 	return res, nil
+}
+
+// writes reports whether a statement changes the database.
+func writes(st sql.Stmt) bool {
+	switch st.(type) {
+	case *sql.Insert, *sql.Update, *sql.Delete, *sql.CreateTable, *sql.DropTable:
+		return true
+	}
+	return false
 }
 
 // bindParams checks that args has a value for every ? of the statement and

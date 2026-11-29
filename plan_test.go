@@ -53,13 +53,14 @@ func TestExplain(t *testing.T) {
 func TestPlansMatchScan(t *testing.T) {
 	d, _ := openSQL(t)
 	mustExec(t, d, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
-	mustExec(t, d, "BEGIN")
+	c := d.Conn()
+	mustExec(t, c, "BEGIN")
 	for id := -50; id <= 400; id++ {
 		if id%4 != 0 {
-			mustExec(t, d, "INSERT INTO t VALUES (?, ?)", id, id%7)
+			mustExec(t, c, "INSERT INTO t VALUES (?, ?)", id, id%7)
 		}
 	}
-	mustExec(t, d, "COMMIT")
+	mustExec(t, c, "COMMIT")
 
 	rng := rand.New(rand.NewSource(11))
 	ops := []string{"=", "<", "<=", ">", ">="}

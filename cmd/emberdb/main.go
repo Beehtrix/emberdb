@@ -38,7 +38,9 @@ func main() {
 	if interactive {
 		fmt.Printf("emberdb %s. Statements end with ';'. Type .help for commands.\n", os.Args[1])
 	}
-	err = run(d, os.Stdin, os.Stdout, interactive)
+	c := d.Conn()
+	err = run(c, os.Stdin, os.Stdout, interactive)
+	c.Close()
 	if cerr := d.Close(); err == nil {
 		err = cerr
 	}
@@ -55,7 +57,7 @@ func isTerminal(f *os.File) bool {
 
 // run reads statements and commands from in and writes their results to
 // out, until the input ends or .quit.
-func run(d *emberdb.DB, in io.Reader, out io.Writer, interactive bool) error {
+func run(d *emberdb.Conn, in io.Reader, out io.Writer, interactive bool) error {
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
 	var pending string // text of a statement that has not ended yet
@@ -145,7 +147,7 @@ func byteOffset(text string, line, col int) int {
 
 // execute runs one statement and prints its result. Text that holds nothing
 // but white space and comments is skipped.
-func execute(d *emberdb.DB, stmt string, out io.Writer) {
+func execute(d *emberdb.Conn, stmt string, out io.Writer) {
 	toks, err := sql.Tokenize(stmt)
 	if err == nil && len(toks) == 1 {
 		return
@@ -168,7 +170,7 @@ func execute(d *emberdb.DB, stmt string, out io.Writer) {
 }
 
 // command runs a shell command and reports whether the shell should stop.
-func command(d *emberdb.DB, fields []string, out io.Writer) bool {
+func command(d *emberdb.Conn, fields []string, out io.Writer) bool {
 	switch fields[0] {
 	case ".quit", ".exit":
 		return true

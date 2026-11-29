@@ -20,7 +20,12 @@ func openSQL(t *testing.T) (*DB, string) {
 	return d, path
 }
 
-func mustExec(t *testing.T, d *DB, q string, args ...interface{}) *Result {
+// execer runs statements: a DB or a Conn.
+type execer interface {
+	Exec(query string, args ...interface{}) (*Result, error)
+}
+
+func mustExec(t *testing.T, d execer, q string, args ...interface{}) *Result {
 	t.Helper()
 	r, err := d.Exec(q, args...)
 	if err != nil {
@@ -49,19 +54,19 @@ func render(rows [][]interface{}) string {
 	return strings.Join(out, ", ")
 }
 
-func query(t *testing.T, d *DB, q string, args ...interface{}) string {
+func query(t *testing.T, d execer, q string, args ...interface{}) string {
 	t.Helper()
 	return render(mustExec(t, d, q, args...).Rows)
 }
 
-func execErr(d *DB, q string, args ...interface{}) string {
+func execErr(d execer, q string, args ...interface{}) string {
 	if _, err := d.Exec(q, args...); err != nil {
 		return err.Error()
 	}
 	return "<no error>"
 }
 
-func setupUsers(t *testing.T, d *DB) {
+func setupUsers(t *testing.T, d execer) {
 	t.Helper()
 	mustExec(t, d, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER)")
 	mustExec(t, d, "INSERT INTO users VALUES (2, 'grace', 45), (1, 'ada', 36), (3, 'linus', NULL)")
@@ -140,11 +145,13 @@ func TestAutomaticKeysRunOut(t *testing.T) {
 	if got := execErr(d, "INSERT INTO t VALUES (5, 'c'), (NULL, 'd')"); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	mustExec(t, d, "BEGIN")
-	if got := execErr(d, "INSERT INTO t VALUES (6, 'e'), (NULL, 'f')"); got != want {
+	c := d.Conn()
+	defer c.Close()
+	mustExec(t, c, "BEGIN")
+	if got := execErr(c, "INSERT INTO t VALUES (6, 'e'), (NULL, 'f')"); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	mustExec(t, d, "COMMIT")
+	mustExec(t, c, "COMMIT")
 	if got := query(t, d, "SELECT * FROM t"); got != "9223372036854775806|a" {
 		t.Fatalf("got %s", got)
 	}
@@ -244,12 +251,14 @@ func TestStatementAtomicity(t *testing.T) {
 		t.Fatalf("after shifting the keys: %s", got)
 	}
 
-	mustExec(t, d, "BEGIN")
-	mustExec(t, d, "INSERT INTO users VALUES (20, 'x', 1)")
-	if got := execErr(d, "INSERT INTO users VALUES (21, 'y', 1), (20, 'dup', 1)"); got != "duplicate primary key: users.id = 20" {
+	c := d.Conn()
+	defer c.Close()
+	mustExec(t, c, "BEGIN")
+	mustExec(t, c, "INSERT INTO users VALUES (20, 'x', 1)")
+	if got := execErr(c, "INSERT INTO users VALUES (21, 'y', 1), (20, 'dup', 1)"); got != "duplicate primary key: users.id = 20" {
 		t.Fatalf("error = %s", got)
 	}
-	mustExec(t, d, "COMMIT")
+	mustExec(t, c, "COMMIT")
 	if got := query(t, d, "SELECT id FROM users WHERE id >= 20"); got != "20" {
 		t.Fatalf("after the transaction: %s", got)
 	}
@@ -282,36 +291,41 @@ func TestUpdateDelete(t *testing.T) {
 func TestTransactions(t *testing.T) {
 	d, _ := openSQL(t)
 	setupUsers(t, d)
-	mustExec(t, d, "BEGIN")
-	mustExec(t, d, "INSERT INTO users VALUES (4, 'x', 1)")
-	if got := query(t, d, "SELECT id FROM users WHERE id = 4"); got != "4" {
+	c := d.Conn()
+	defer c.Close()
+	mustExec(t, c, "BEGIN")
+	mustExec(t, c, "INSERT INTO users VALUES (4, 'x', 1)")
+	if got := query(t, c, "SELECT id FROM users WHERE id = 4"); got != "4" {
 		t.Fatal("a transaction does not see its own insert")
 	}
-	mustExec(t, d, "ROLLBACK")
 	if got := query(t, d, "SELECT id FROM users WHERE id = 4"); got != "" {
+		t.Fatal("an uncommitted insert is visible outside its transaction")
+	}
+	mustExec(t, c, "ROLLBACK")
+	if got := query(t, c, "SELECT id FROM users WHERE id = 4"); got != "" {
 		t.Fatal("ROLLBACK kept the insert")
 	}
-	mustExec(t, d, "BEGIN")
-	mustExec(t, d, "INSERT INTO users VALUES (4, 'x', 1)")
-	mustExec(t, d, "COMMIT")
+	mustExec(t, c, "BEGIN")
+	mustExec(t, c, "INSERT INTO users VALUES (4, 'x', 1)")
+	mustExec(t, c, "COMMIT")
 	if got := query(t, d, "SELECT id FROM users WHERE id = 4"); got != "4" {
 		t.Fatal("COMMIT lost the insert")
 	}
-	for _, c := range []struct{ q, want string }{
+	for _, q := range []struct{ q, want string }{
 		{"COMMIT", "no transaction is open"},
 		{"ROLLBACK", "no transaction is open"},
 	} {
-		if got := execErr(d, c.q); got != c.want {
-			t.Errorf("%s: %s", c.q, got)
+		if got := execErr(c, q.q); got != q.want {
+			t.Errorf("%s: %s", q.q, got)
 		}
 	}
-	mustExec(t, d, "BEGIN")
-	if got := execErr(d, "BEGIN"); got != "a transaction is already open" {
+	mustExec(t, c, "BEGIN")
+	if got := execErr(c, "BEGIN"); got != "a transaction is already open" {
 		t.Errorf("BEGIN twice: %s", got)
 	}
-	mustExec(t, d, "CREATE TABLE z (a INT)")
-	mustExec(t, d, "ROLLBACK")
-	if got := execErr(d, "SELECT * FROM z"); got != "no such table: z" {
+	mustExec(t, c, "CREATE TABLE z (a INT)")
+	mustExec(t, c, "ROLLBACK")
+	if got := execErr(c, "SELECT * FROM z"); got != "no such table: z" {
 		t.Fatalf("after rolling back CREATE TABLE: %s", got)
 	}
 }
@@ -323,11 +337,13 @@ func TestRowTooLarge(t *testing.T) {
 	if got := execErr(d, "INSERT INTO big VALUES (1, ?)", huge); !strings.Contains(got, "row too large") {
 		t.Fatalf("error = %s", got)
 	}
-	mustExec(t, d, "BEGIN")
-	if got := execErr(d, "INSERT INTO big VALUES (2, 'ok'), (3, ?)", huge); !strings.Contains(got, "row too large") {
+	c := d.Conn()
+	defer c.Close()
+	mustExec(t, c, "BEGIN")
+	if got := execErr(c, "INSERT INTO big VALUES (2, 'ok'), (3, ?)", huge); !strings.Contains(got, "row too large") {
 		t.Fatalf("error = %s", got)
 	}
-	mustExec(t, d, "COMMIT")
+	mustExec(t, c, "COMMIT")
 	if got := query(t, d, "SELECT id FROM big"); got != "" {
 		t.Fatalf("rows after failed inserts: %s", got)
 	}
