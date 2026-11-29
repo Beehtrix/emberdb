@@ -115,3 +115,91 @@ func TestParseRejectsDeepNesting(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+func TestParseStatements(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"create table Users (ID int primary key, name text not null)",
+			"CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"},
+		{"CREATE TABLE t (a TEXT NOT NULL PRIMARY KEY)", "CREATE TABLE t (a TEXT PRIMARY KEY NOT NULL)"},
+		{"DROP TABLE t", "DROP TABLE t"},
+		{"INSERT INTO t (a, b) VALUES (1, 'x'), (?, NULL)", "INSERT INTO t (a, b) VALUES (1, 'x'), (?, NULL)"},
+		{"INSERT INTO t VALUES (-1)", "INSERT INTO t VALUES ((-1))"},
+		{"UPDATE t SET a = a + 1, b = ? WHERE a > ?", "UPDATE t SET a = (a + 1), b = ? WHERE (a > ?)"},
+		{"DELETE FROM t WHERE a IS NULL", "DELETE FROM t WHERE (a IS NULL)"},
+		{"DELETE FROM t", "DELETE FROM t"},
+		{"BEGIN", "BEGIN"},
+		{"COMMIT;", "COMMIT"},
+		{"ROLLBACK", "ROLLBACK"},
+	}
+	for _, c := range cases {
+		if got := mustParse(t, c.in); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.in, got, c.want)
+		}
+	}
+}
+
+func TestParseStatementErrors(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"CREATE TABLE t ()", "line 1, column 17: expected a column name, found )"},
+		{"CREATE TABLE t (a FLOAT)", "line 1, column 19: expected INTEGER or TEXT, found float"},
+		{"CREATE TABLE t (a INT NOT NULL NOT NULL)", "line 1, column 32: duplicate NOT NULL"},
+		{"CREATE TABLE t (a INT PRIMARY KEY PRIMARY KEY)", "line 1, column 35: duplicate PRIMARY KEY"},
+		{"CREATE INDEX i ON t (a)", "line 1, column 8: expected TABLE, found index"},
+		{"INSERT INTO t () VALUES (1)", "line 1, column 16: expected a column name, found )"},
+		{"INSERT INTO t VALUES ()", "line 1, column 23: expected an expression, found )"},
+		{"INSERT INTO t (a) VALUES (1", "line 1, column 28: expected ), found end of input"},
+		{"UPDATE t SET WHERE a = 1",
+			`line 1, column 14: expected a column name, found keyword WHERE (write "where" to use it as a name)`},
+		{"UPDATE t SET a 1", "line 1, column 16: expected =, found 1"},
+		{"DELETE t", "line 1, column 8: expected FROM, found t"},
+	}
+	for _, c := range cases {
+		if got := parseError(c.in); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.in, got, c.want)
+		}
+	}
+}
+
+func TestParseTrailingInput(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"SELECT 1; SELECT 2",
+			"line 1, column 11: expected end of statement, found keyword SELECT (use ParseAll for several statements)"},
+		{"", "line 1, column 1: empty statement"},
+		{"  ;", "line 1, column 3: empty statement"},
+	}
+	for _, c := range cases {
+		if got := parseError(c.in); got != c.want {
+			t.Errorf("%q\n got  %s\n want %s", c.in, got, c.want)
+		}
+	}
+	mustParse(t, "SELECT 1;")
+}
+
+func TestParseAll(t *testing.T) {
+	stmts, err := ParseAll("BEGIN; INSERT INTO t VALUES (?);; SELECT ? ; COMMIT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range stmts {
+		got = append(got, s.String())
+	}
+	if want := "BEGIN|INSERT INTO t VALUES (?)|SELECT ?|COMMIT"; strings.Join(got, "|") != want {
+		t.Fatalf("got %q, want %q", strings.Join(got, "|"), want)
+	}
+	if i := stmts[1].(*Insert).Rows[0][0].(*Param).Index; i != 1 {
+		t.Fatalf("param in the INSERT has index %d, want 1", i)
+	}
+	if i := stmts[2].(*Select).Items[0].Expr.(*Param).Index; i != 1 {
+		t.Fatalf("param in the SELECT has index %d, want 1", i)
+	}
+	for _, src := range []string{"", ";;", " -- just a comment\n"} {
+		if stmts, err := ParseAll(src); err != nil || len(stmts) != 0 {
+			t.Fatalf("ParseAll(%q) = %d statements, %v", src, len(stmts), err)
+		}
+	}
+	_, err = ParseAll("SELECT 1 SELECT 2")
+	if want := "line 1, column 10: expected ; or end of input, found keyword SELECT"; err == nil || err.Error() != want {
+		t.Fatalf("error = %v, want %s", err, want)
+	}
+}

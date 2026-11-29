@@ -17,15 +17,48 @@ func Parse(src string) (Stmt, error) {
 		return nil, err
 	}
 	p := &parser{toks: toks}
+	if t := p.peek(); t.Kind == TokEOF || p.isOp(";") {
+		return nil, p.errorAt(t, "empty statement")
+	}
 	s, err := p.statement()
 	if err != nil {
 		return nil, err
 	}
-	p.acceptOp(";")
+	semicolon := p.acceptOp(";")
 	if t := p.peek(); t.Kind != TokEOF {
-		return nil, p.errorAt(t, "expected end of statement, found %s", describe(t))
+		hint := ""
+		if semicolon {
+			hint = " (use ParseAll for several statements)"
+		}
+		return nil, p.errorAt(t, "expected end of statement, found %s%s", describe(t), hint)
 	}
 	return s, nil
+}
+
+// ParseAll parses a script of statements separated by semicolons. Empty
+// statements are skipped, so an empty script gives no statements.
+func ParseAll(src string) ([]Stmt, error) {
+	toks, err := Tokenize(src)
+	if err != nil {
+		return nil, err
+	}
+	p := &parser{toks: toks}
+	var stmts []Stmt
+	for {
+		for p.acceptOp(";") {
+		}
+		if p.peek().Kind == TokEOF {
+			return stmts, nil
+		}
+		s, err := p.statement()
+		if err != nil {
+			return nil, err
+		}
+		stmts = append(stmts, s)
+		if !p.acceptOp(";") && p.peek().Kind != TokEOF {
+			return nil, p.unexpected("; or end of input")
+		}
+	}
 }
 
 // parser builds statements from tokens by recursive descent: one method per
@@ -127,12 +160,219 @@ func (p *parser) name(what string) (string, error) {
 	return "", p.unexpected(what)
 }
 
+// statement parses one statement, chosen by its first keyword.
 func (p *parser) statement() (Stmt, error) {
 	p.params = 0
-	if p.isKeyword("SELECT") {
-		return p.selectStmt()
+	if t := p.peek(); t.Kind == TokKeyword {
+		switch t.Text {
+		case "SELECT":
+			return p.selectStmt()
+		case "CREATE":
+			return p.createTable()
+		case "DROP":
+			return p.dropTable()
+		case "INSERT":
+			return p.insert()
+		case "UPDATE":
+			return p.update()
+		case "DELETE":
+			return p.deleteStmt()
+		case "BEGIN":
+			p.next()
+			return &Begin{}, nil
+		case "COMMIT":
+			p.next()
+			return &Commit{}, nil
+		case "ROLLBACK":
+			p.next()
+			return &Rollback{}, nil
+		}
 	}
 	return nil, p.unexpected("a statement")
+}
+
+func (p *parser) createTable() (Stmt, error) {
+	p.next() // CREATE
+	if err := p.expectKeyword("TABLE"); err != nil {
+		return nil, err
+	}
+	s := &CreateTable{}
+	var err error
+	if s.Name, err = p.name("a table name"); err != nil {
+		return nil, err
+	}
+	if err := p.expectOp("("); err != nil {
+		return nil, err
+	}
+	for {
+		c, err := p.columnDef()
+		if err != nil {
+			return nil, err
+		}
+		s.Columns = append(s.Columns, c)
+		if !p.acceptOp(",") {
+			break
+		}
+	}
+	if err := p.expectOp(")"); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// columnDef parses a column name, its type, and any constraints, which may
+// come in either order but only once each.
+func (p *parser) columnDef() (ColumnDef, error) {
+	var c ColumnDef
+	var err error
+	if c.Name, err = p.name("a column name"); err != nil {
+		return c, err
+	}
+	switch {
+	case p.acceptKeyword("INTEGER"), p.acceptKeyword("INT"):
+		c.Type = TypeInteger
+	case p.acceptKeyword("TEXT"):
+		c.Type = TypeText
+	default:
+		return c, p.unexpected("INTEGER or TEXT")
+	}
+	for {
+		t := p.peek()
+		switch {
+		case p.acceptKeyword("PRIMARY"):
+			if err := p.expectKeyword("KEY"); err != nil {
+				return c, err
+			}
+			if c.PrimaryKey {
+				return c, p.errorAt(t, "duplicate PRIMARY KEY")
+			}
+			c.PrimaryKey = true
+		case p.acceptKeyword("NOT"):
+			if err := p.expectKeyword("NULL"); err != nil {
+				return c, err
+			}
+			if c.NotNull {
+				return c, p.errorAt(t, "duplicate NOT NULL")
+			}
+			c.NotNull = true
+		default:
+			return c, nil
+		}
+	}
+}
+
+func (p *parser) dropTable() (Stmt, error) {
+	p.next() // DROP
+	if err := p.expectKeyword("TABLE"); err != nil {
+		return nil, err
+	}
+	name, err := p.name("a table name")
+	if err != nil {
+		return nil, err
+	}
+	return &DropTable{Name: name}, nil
+}
+
+func (p *parser) insert() (Stmt, error) {
+	p.next() // INSERT
+	if err := p.expectKeyword("INTO"); err != nil {
+		return nil, err
+	}
+	s := &Insert{}
+	var err error
+	if s.Table, err = p.name("a table name"); err != nil {
+		return nil, err
+	}
+	if p.acceptOp("(") {
+		s.Columns = []string{}
+		for {
+			c, err := p.name("a column name")
+			if err != nil {
+				return nil, err
+			}
+			s.Columns = append(s.Columns, c)
+			if !p.acceptOp(",") {
+				break
+			}
+		}
+		if err := p.expectOp(")"); err != nil {
+			return nil, err
+		}
+	}
+	if err := p.expectKeyword("VALUES"); err != nil {
+		return nil, err
+	}
+	for {
+		if err := p.expectOp("("); err != nil {
+			return nil, err
+		}
+		var row []Expr
+		for {
+			e, err := p.expr()
+			if err != nil {
+				return nil, err
+			}
+			row = append(row, e)
+			if !p.acceptOp(",") {
+				break
+			}
+		}
+		if err := p.expectOp(")"); err != nil {
+			return nil, err
+		}
+		s.Rows = append(s.Rows, row)
+		if !p.acceptOp(",") {
+			return s, nil
+		}
+	}
+}
+
+func (p *parser) update() (Stmt, error) {
+	p.next() // UPDATE
+	s := &Update{}
+	var err error
+	if s.Table, err = p.name("a table name"); err != nil {
+		return nil, err
+	}
+	if err := p.expectKeyword("SET"); err != nil {
+		return nil, err
+	}
+	for {
+		a := Assignment{}
+		if a.Column, err = p.name("a column name"); err != nil {
+			return nil, err
+		}
+		if err := p.expectOp("="); err != nil {
+			return nil, err
+		}
+		if a.Value, err = p.expr(); err != nil {
+			return nil, err
+		}
+		s.Set = append(s.Set, a)
+		if !p.acceptOp(",") {
+			break
+		}
+	}
+	if s.Where, err = p.where(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (p *parser) deleteStmt() (Stmt, error) {
+	p.next() // DELETE
+	if err := p.expectKeyword("FROM"); err != nil {
+		return nil, err
+	}
+	s := &Delete{}
+	var err error
+	if s.Table, err = p.name("a table name"); err != nil {
+		return nil, err
+	}
+	if s.Where, err = p.where(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 func (p *parser) selectStmt() (Stmt, error) {
