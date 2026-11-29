@@ -4,18 +4,43 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/retgere5/emberdb.svg)](https://pkg.go.dev/github.com/retgere5/emberdb)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A crash-safe embedded database, written from scratch in Go and built to be
-read as much as run. A B+tree in a single file, a write-ahead log,
-transactions, and a test suite that crashes the database at every single file
-operation to prove that recovery works. On top of it sits a hand-written SQL
-parser; running SQL against the store is the next phase. No dependencies
-outside the standard library.
+A crash-safe embedded SQL database, written from scratch in Go and built to be
+read as much as run. Tables live in a B+tree in a single file, a write-ahead
+log makes every commit survive a crash, and a test suite crashes the database
+at every single file operation to prove it. No dependencies outside the
+standard library.
 
-![A writer process is killed three times; each time recovery keeps every acknowledged transfer and the money still adds up.](docs/crashdemo.svg)
+![An emberdb shell session: create a table, insert rows, select with WHERE and ORDER BY, and EXPLAIN a primary key lookup.](docs/shell.svg)
+
+## Try it
+
+    go install github.com/retgere5/emberdb/cmd/emberdb@latest
+    emberdb shop.db
+
+or, from a clone, `go run ./cmd/emberdb shop.db`. Statements end with `;`,
+and `.help` lists the shell's commands.
+
+From Go:
+
+    import "github.com/retgere5/emberdb"
+
+    d, err := emberdb.Open("shop.db")
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer d.Close()
+
+    _, err = d.Exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER)")
+    _, err = d.Exec("INSERT INTO items (name, price) VALUES (?, ?)", "lamp", 25)
+
+    res, err := d.Exec("SELECT name, price FROM items WHERE price < ? ORDER BY price", 100)
+    for _, row := range res.Rows {
+        fmt.Println(row[0], row[1]) // values are nil, int64 or string
+    }
 
 ## How it works
 
-Each phase comes with an article that walks through the code:
+Each layer comes with an article that walks through its code:
 
 1. [Pages and a B+tree](docs/01-storage.md): the file format, search, splits
    and deletes, and a split bug that hid for months.
@@ -25,105 +50,86 @@ Each phase comes with an article that walks through the code:
 3. [From SQL text to a tree](docs/03-sql.md): a hand-written lexer and parser,
    precedence climbing, error messages that point at the problem, and a fuzzer
    that checks every parsed statement prints back to itself.
-
-## Use it
-
-    go get github.com/retgere5/emberdb
-
-The API lives in `pkg/db`:
-
-    d, err := db.Open("bank.db", nil)
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer d.Close()
-
-    // Both writes land together, or neither does.
-    err = d.Update(func(tx *db.Tx) error {
-        if err := tx.Put([]byte("alice"), []byte("90")); err != nil {
-            return err
-        }
-        return tx.Put([]byte("bob"), []byte("110"))
-    })
-
-    balance, found, err := d.Get([]byte("alice"))
+4. [Running SQL](docs/04-executor.md): tables in a key-value store, keys that
+   sort like their values, SQL's three-valued logic, a planner that uses the
+   primary key, and statements that fail without leaving anything behind.
 
 ## What works today
 
-- Transactions: `Begin`, any number of `Put`, `Get`, `Delete` and `Scan`, then
-  `Commit` or `Rollback`
-- Crash safety: a write-ahead log of full page images, synced on every commit
-- Recovery on open: committed transactions that had not fully reached the
-  database file are written there again
-- Checkpoints that keep the log small, and a free list that reuses the pages
-  deletes give back
-- Files written by phase one open as they are
-- A SQL parser in `pkg/sql` for `CREATE TABLE`, `DROP TABLE`, `INSERT`,
-  `SELECT`, `UPDATE`, `DELETE` and transactions, with `?` placeholders; the
-  statements are parsed but not run yet
+- `CREATE TABLE`, `DROP TABLE`, `INSERT` (several rows at once), `SELECT` with
+  `WHERE`, `ORDER BY`, `LIMIT` and `OFFSET`, `UPDATE`, `DELETE`, `EXPLAIN`
+- `BEGIN`, `COMMIT` and `ROLLBACK`; outside a transaction every statement
+  commits on its own
+- `INTEGER` and `TEXT` columns, `PRIMARY KEY` and `NOT NULL`, NULL handled the
+  SQL way, and an `INTEGER PRIMARY KEY` that numbers itself when left out
+- `?` placeholders for values, so user input never has to be pasted into SQL
+- Lookups and range scans on the primary key; other conditions scan the table
+- Crash safety: a write-ahead log of full page images, recovery on open,
+  checkpoints, and a free list that reuses the pages deletes give back
+- An interactive shell with `.tables` and `.schema`
+- The key-value store underneath can be used on its own, in `pkg/db`
 
-## Guarantees and assumptions
+## Crash safety
 
-- When `Commit` returns nil, the transaction survives a crash or a power loss.
+- When `COMMIT`, or a statement run outside a transaction, returns without an
+  error, its changes survive a crash or a power loss.
 - A crash never leaves part of a transaction behind.
-- When `Commit` returns an error, the outcome is unknown until the database is
-  reopened. After an I/O error the handle stops working (`ErrFailed`): close
-  it and open the database again, which runs recovery. A failed fsync is never
-  retried.
+- When a commit returns an error, the outcome is unknown until the database is
+  reopened. After an I/O error the handle stops working: close it and open the
+  database again, which runs recovery. A failed fsync is never retried.
 - All of this relies on fsync reaching stable storage. Some disks report
   writes as done while they are still in a volatile cache; no database can be
   crash-safe on those.
 - On Windows a directory cannot be synced, so emberdb relies on NTFS to make a
   new file's directory entry durable when the file itself is flushed.
-- One process at a time, and one goroutine per `DB`. Only one transaction can
-  be open at a time, and its changes are kept in memory until `Commit`.
-- `Options.NoSync` skips fsync. It is meant for tests and benchmarks and gives
-  no guarantee across a power loss.
+- One process at a time, and one goroutine per database. Only one transaction
+  can be open at a time, and its changes are kept in memory until it commits.
 - The log lives next to the database as `<name>.wal`. Do not delete it after a
   crash, and do not mix the files of different databases.
 
-## How it is tested
-
-Besides the unit tests of each layer, two tests go after the durability claim
-directly.
-
-The first runs workloads of random transactions on an in-memory file system
-that can simulate a power loss at any file operation: writes that were not
-synced are lost, kept, or torn, and a new file vanishes unless its directory
-was synced. The test crashes the workload at every single operation in turn,
-1,219 crash points under five power-loss models, reopens the database, and
-requires that it passes an integrity check, has no leaked pages, and holds
-exactly the last committed state (or the commit that was in flight). It also
-crashes a second time in the middle of recovery.
-
-The second runs a real writer process and kills it at random moments. The demo
-at the top of this page does the same:
+The crash demo moves money between ten bank accounts, one transaction per
+transfer, kills the writer at a random moment, reopens the database, and
+checks that every acknowledged transfer is there and the money still adds up:
 
     go run ./cmd/crashdemo
 
-It moves money between ten bank accounts, one transaction per transfer, kills
-the writer, reopens the database, and checks that every acknowledged transfer
-is there and that the money still adds up. A kill can land after a transfer
-reached the log but before the writer reported it, so recovery may find one
-more transfer than was acknowledged.
+![A writer process is killed three times; each time recovery keeps every acknowledged transfer and the money still adds up.](docs/crashdemo.svg)
+
+## How it is tested
+
+Besides the unit tests of each layer, a few tests go after the big claims
+directly:
+
+- A simulated file system can lose power at any file operation: writes that
+  were not synced are lost, kept, or torn, and a new file vanishes unless its
+  directory was synced. Random workloads are crashed at every single
+  operation in turn, 1,219 crash points under five power-loss models, and the
+  reopened database must pass an integrity check, leak no pages, and hold
+  exactly the last committed state. A second test crashes again during
+  recovery.
+- A real writer process is killed at random moments.
+- The SQL parser is fuzzed, and everything it accepts must print back as SQL
+  that parses to the same tree.
+- 500 random queries on the primary key are run twice, once with the planner's
+  lookups and once forced to scan, and must return the same rows.
 
 ## Roadmap
 
 - [x] Phase 1: pager and B+tree
 - [x] Phase 2: write-ahead log, transactions and crash recovery
 - [x] Phase 3: SQL frontend (lexer, parser, syntax tree)
-- [ ] Phase 4: query planner and executor (`CREATE TABLE`, `INSERT`, `SELECT ... WHERE`, `DELETE`)
+- [x] Phase 4: running SQL (catalog, planner, executor, shell)
 - [ ] Phase 5: concurrent transactions with MVCC
 - [ ] Phase 6: SQL injection seen from the parser, parameterized queries, isolation
 
 ## Deliberately out of scope (for now)
 
 - No server; this is embedded, like SQLite
-- SQL is parsed but not executed yet; that is the next phase
+- No secondary indexes, joins, subqueries or aggregate functions yet
 - No concurrent transactions or snapshot reads; those come with MVCC
 - The file never shrinks: freed pages are reused, not returned
-- No overflow pages: a key and value together can take up to a third of a page
-- No query optimizer, no joins, no rich types
+- A row can take up to a third of a page (about 1.3 KB by default)
+- No query optimizer beyond the primary key, and only two types
 
 ## Contributing
 
@@ -134,12 +140,14 @@ to run the tests and what a change needs.
 
 ## Layout
 
-    pkg/vfs            file system interface the storage layers run on
-    pkg/pager          fixed-size page I/O over a file
-    pkg/btree          B+tree: nodes, split, delete/merge, scan, invariant checks
-    pkg/wal            write-ahead log of full page images
-    pkg/db             transactions, commit, checkpoints, recovery
+    *.go               the SQL engine: catalog, encoding, evaluation, planner, executor
+    cmd/emberdb        interactive SQL shell
     pkg/sql            SQL lexer, parser and syntax tree
+    pkg/db             key-value store: transactions, commit, checkpoints, recovery
+    pkg/wal            write-ahead log of full page images
+    pkg/btree          B+tree: nodes, split, delete/merge, scan, invariant checks
+    pkg/pager          fixed-size page I/O over a file
+    pkg/vfs            file system interface the storage layers run on
     internal/crashfs   in-memory file system that simulates crashes, for tests
     internal/bank      bank transfer workload for the kill test and the demo
     cmd/crashdemo      kill-and-recover demo
