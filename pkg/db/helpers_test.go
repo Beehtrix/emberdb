@@ -66,6 +66,13 @@ func sameMap(a, b map[string]string) bool {
 // meta page, a page of the tree, or a page on the free list.
 func assertNoLeaks(t *testing.T, d *DB) {
 	t.Helper()
+	if err := leakCheck(d); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// leakCheck is assertNoLeaks returning an error, for callers that add context.
+func leakCheck(d *DB) error {
 	count := d.pager.PageCount()
 	owner := map[pager.PageID]string{0: "meta"}
 	claim := func(id pager.PageID, who string) error {
@@ -79,12 +86,13 @@ func assertNoLeaks(t *testing.T, d *DB) {
 		return nil
 	}
 	if err := d.committedTree().Pages(func(id pager.PageID) error { return claim(id, "tree") }); err != nil {
-		t.Fatal(err)
+		return err
 	}
 	if err := walkFree(readStore{d}, d.freeHead, count, func(id pager.PageID) error { return claim(id, "free list") }); err != nil {
-		t.Fatal(err)
+		return err
 	}
 	if len(owner) != count {
-		t.Fatalf("only %d of %d pages are accounted for: pages leaked", len(owner), count)
+		return fmt.Errorf("only %d of %d pages are accounted for: pages leaked", len(owner), count)
 	}
+	return nil
 }
