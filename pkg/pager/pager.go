@@ -4,7 +4,8 @@ package pager
 
 import (
 	"fmt"
-	"os"
+
+	"github.com/retgere5/emberdb/pkg/vfs"
 )
 
 // DefaultPageSize is the page size used unless overridden.
@@ -18,29 +19,23 @@ type Page []byte
 
 // Pager reads and writes fixed-size pages on a file.
 type Pager struct {
-	file     *os.File
+	file     vfs.File
 	pageSize int
 	numPages int
 }
 
-// Open opens (or creates) a pager-backed file with the given page size.
-// An existing file's length must be a multiple of pageSize.
-func Open(path string, pageSize int) (*Pager, error) {
+// Open serves pages of pageSize bytes from f, whose length must be a multiple
+// of pageSize. On success the pager owns f and Close closes it; on error f is
+// left open for the caller.
+func Open(f vfs.File, pageSize int) (*Pager, error) {
 	if pageSize < 64 {
 		return nil, fmt.Errorf("page size %d too small", pageSize)
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	size, err := f.Size()
 	if err != nil {
 		return nil, err
 	}
-	info, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	size := info.Size()
 	if size%int64(pageSize) != 0 {
-		f.Close()
 		return nil, fmt.Errorf("file size %d is not a multiple of page size %d", size, pageSize)
 	}
 	return &Pager{file: f, pageSize: pageSize, numPages: int(size / int64(pageSize))}, nil
@@ -64,29 +59,22 @@ func (p *Pager) ReadPage(id PageID) (Page, error) {
 	return buf, nil
 }
 
-// WritePage writes data to the page with the given id.
+// WritePage writes data to the page with the given id. Writing the page just
+// past the last one appends it, growing the file by one page.
 func (p *Pager) WritePage(id PageID, data Page) error {
 	if len(data) != p.pageSize {
 		return fmt.Errorf("page data length %d != page size %d", len(data), p.pageSize)
 	}
-	if int(id) >= p.numPages {
+	if int(id) > p.numPages {
 		return fmt.Errorf("page %d out of range (have %d pages)", id, p.numPages)
 	}
 	if _, err := p.file.WriteAt(data, int64(id)*int64(p.pageSize)); err != nil {
 		return err
 	}
-	return nil
-}
-
-// AllocatePage grows the file by one zeroed page and returns its id.
-func (p *Pager) AllocatePage() (PageID, error) {
-	id := PageID(p.numPages)
-	zero := make(Page, p.pageSize)
-	if _, err := p.file.WriteAt(zero, int64(id)*int64(p.pageSize)); err != nil {
-		return 0, err
+	if int(id) == p.numPages {
+		p.numPages++
 	}
-	p.numPages++
-	return id, nil
+	return nil
 }
 
 // Sync flushes buffered writes to stable storage.
