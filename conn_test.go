@@ -196,5 +196,5 @@ func TestConcurrentConns(t *testing.T) {
 	for _, n := range conflicts {
 		total += n
 	}
-	t.Logf("%d transfers retried after a conflict", total)
+	t.Logf("%d conflicts, each followed by a retry", total)
 }
