@@ -200,6 +200,7 @@ primary key scans the table. There are no joins, subqueries, GROUP BY or
 aggregate functions, and results are built in memory. Each of those is a good
 next step, and some are open issues for anyone who wants to try.
 
-Next, though, is concurrency: emberdb serves one goroutine with one
-transaction at a time. Part 5 brings in MVCC, so that readers no longer wait
-for writers.
+Next, though, was concurrency: this part serves one goroutine with one
+transaction at a time. [Part 5](05-concurrency.md) brings in snapshots, so
+that readers no longer wait for writers, and moves BEGIN and COMMIT onto a
+`Conn`, a session that each goroutine opens for itself.

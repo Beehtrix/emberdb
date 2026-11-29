@@ -5,10 +5,11 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A crash-safe embedded SQL database, written from scratch in Go and built to be
-read as much as run. Tables live in a B+tree in a single file, a write-ahead
-log makes every commit survive a crash, and a test suite crashes the database
-at every single file operation to prove it. No dependencies outside the
-standard library.
+read as much as run. Tables live in a B+tree in a single file. A write-ahead
+log makes every commit survive a crash, and keeps the older versions of pages
+that let readers see a consistent snapshot without waiting for a writer. A
+test suite crashes the database at every single file operation to prove it.
+No dependencies outside the standard library.
 
 ![An emberdb shell session: create a table, insert rows, select with WHERE and ORDER BY, and EXPLAIN a primary key lookup.](docs/shell.svg)
 
@@ -38,6 +39,18 @@ From Go:
         fmt.Println(row[0], row[1]) // values are nil, int64 or string
     }
 
+A `DB` can be shared by any number of goroutines. A transaction that spans
+several statements runs on a `Conn`, one per goroutine:
+
+    c := d.Conn()
+    defer c.Close()
+    _, err = c.Exec("BEGIN")
+    _, err = c.Exec("UPDATE items SET price = price - 5 WHERE name = ?", "lamp")
+    _, err = c.Exec("COMMIT")
+
+If another transaction committed after `BEGIN`, the first statement that
+writes fails with `emberdb.ErrConflict`: roll back and try again.
+
 ## How it works
 
 Each layer comes with an article that walks through its code:
@@ -53,13 +66,19 @@ Each layer comes with an article that walks through its code:
 4. [Running SQL](docs/04-executor.md): tables in a key-value store, keys that
    sort like their values, SQL's three-valued logic, a planner that uses the
    primary key, and statements that fail without leaving anything behind.
+5. [Readers that never wait](docs/05-concurrency.md): snapshots served from the
+   write-ahead log, checkpoints that wait for the oldest reader, one writer at
+   a time, and the conflicts that keep transactions serializable.
 
 ## What works today
 
 - `CREATE TABLE`, `DROP TABLE`, `INSERT` (several rows at once), `SELECT` with
   `WHERE`, `ORDER BY`, `LIMIT` and `OFFSET`, `UPDATE`, `DELETE`, `EXPLAIN`
-- `BEGIN`, `COMMIT` and `ROLLBACK`; outside a transaction every statement
-  commits on its own
+- `BEGIN`, `COMMIT` and `ROLLBACK` on a `Conn`; outside a transaction every
+  statement commits on its own
+- Snapshot reads: a read sees the database as the last commit before it began
+  left it, and never waits; write transactions take turns, and every
+  transaction behaves as if it ran alone
 - `INTEGER` and `TEXT` columns, `PRIMARY KEY` and `NOT NULL`, NULL handled the
   SQL way, and an `INTEGER PRIMARY KEY` that numbers itself when left out
 - `||` joins TEXT values, and `LIKE` and `NOT LIKE` match them against a
@@ -84,11 +103,13 @@ Each layer comes with an article that walks through its code:
   crash-safe on those.
 - On Windows a directory cannot be synced, so emberdb relies on NTFS to make a
   new file's directory entry durable when the file itself is flushed.
-- One process at a time, and one goroutine per database. Nothing enforces
-  the first part yet: two processes writing to the same file lose each
-  other's commits without an error ([#15](https://github.com/retgere5/emberdb/issues/15)).
-  Only one transaction can be open at a time, and its changes are kept in
-  memory until it commits.
+- One process at a time; inside it, any number of goroutines. Nothing
+  enforces the first part yet: a second process that opens the file starts
+  the log over under the first one, which then loses commits and can read
+  damaged pages without an error ([#15](https://github.com/retgere5/emberdb/issues/15)).
+  One write transaction is open at a time, and its changes are kept in
+  memory until it commits. A read transaction that stays open keeps the log
+  from starting over, so the log grows until it ends.
 - The log lives next to the database as `<name>.wal`. Do not delete it after a
   crash, and do not mix the files of different databases.
 
@@ -108,11 +129,13 @@ directly:
 - A simulated file system can lose power at any file operation: writes that
   were not synced are lost, kept, or torn, and a new file vanishes unless its
   directory was synced. Random workloads are crashed at every single
-  operation in turn, 1,219 crash points under five power-loss models, and the
-  reopened database must pass an integrity check, leak no pages, and hold
-  exactly the last committed state. A second test crashes again during
-  recovery.
+  operation in turn, 888 crash points under five power-loss models, and 725
+  more while a reader holds an old snapshot. The reopened database must pass
+  an integrity check, leak no pages, and hold exactly the last committed
+  state. A second test crashes again during recovery.
 - A real writer process is killed at random moments.
+- Writer goroutines move money between accounts while reader goroutines
+  check that every snapshot adds up, under the race detector in CI.
 - The SQL parser is fuzzed, and everything it accepts must print back as SQL
   that parses to the same tree.
 - 500 random queries on the primary key are run twice, once with the planner's
@@ -124,14 +147,14 @@ directly:
 - [x] Phase 2: write-ahead log, transactions and crash recovery
 - [x] Phase 3: SQL frontend (lexer, parser, syntax tree)
 - [x] Phase 4: running SQL (catalog, planner, executor, shell)
-- [ ] Phase 5: concurrent transactions with MVCC
+- [x] Phase 5: snapshot reads and concurrent readers (MVCC)
 - [ ] Phase 6: SQL injection seen from the parser, parameterized queries, isolation
 
 ## Deliberately out of scope (for now)
 
 - No server; this is embedded, like SQLite
 - No secondary indexes, joins, subqueries or aggregate functions yet
-- No concurrent transactions or snapshot reads; those come with MVCC
+- No concurrent writers: write transactions take turns
 - The file never shrinks: freed pages are reused, not returned
 - A row can take up to a third of a page (about 1.3 KB by default)
 - No query optimizer beyond the primary key, and only two types

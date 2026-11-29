@@ -43,6 +43,7 @@ commits. Its B+tree runs on a page store that keeps every changed page in a map:
 ```go
 type txPages struct {
 	db        *DB
+	seq       uint64 // the snapshot it reads, see part 5
 	dirty     map[pager.PageID]pager.Page
 	pageCount int
 	freeHead  pager.PageID
@@ -55,8 +56,8 @@ a `PageStore`. Rolling back means throwing the map away, and since nothing has
 reached the files, there is nothing to undo.
 
 The cost is that a transaction has to fit in memory, and there is only one
-writer: one goroutine, one open transaction at a time. Concurrent transactions
-come much later, with MVCC.
+writer at a time. [Part 5](05-concurrency.md) lets any number of readers run
+alongside it.
 
 ## Choosing a log
 
@@ -150,6 +151,12 @@ Step 4 looks reckless: the database file is changed and never synced. But it is
 safe, because the log already holds every one of those pages. If the writes are
 lost or torn, recovery writes them again.
 
+[Part 5](05-concurrency.md) drops step 4. A commit now stops at the log, and
+its pages reach the database file only at a checkpoint, which copies them out
+of the log. That is what lets a reader keep the older versions of pages that
+later commits changed. The rest of this page still holds: the log is synced
+before a commit returns, and recovery replays it.
+
 A checkpoint is what finally lets the log go. It syncs the database file, then
 resets the log. The order matters. Resetting the log before the file is synced
 would throw away the only durable copy of the latest transactions. A checkpoint
@@ -207,8 +214,9 @@ handle and open the database again, which runs recovery from the log.
 This also decides what `Commit`'s error means. If the error comes before the
 log was synced, the transaction may or may not have reached the disk, and the
 only way to find out is to reopen. If the log was synced and only writing the
-pages into the database file failed, the transaction is durable, so `Commit`
-returns nil and only the handle is marked failed.
+pages into the database file failed (since part 5, in the checkpoint that a
+commit can start), the transaction is durable, so `Commit` returns nil and
+only the handle is marked failed.
 
 ## Reusing freed pages
 
@@ -259,8 +267,9 @@ the workload from scratch, crashes at that operation, and recovers under each
 of the five models. After every recovery the database must pass `Check`, must
 have no leaked pages, and must hold exactly the state after the last commit
 that returned nil, or the state of the commit that was in progress when the
-crash hit. Four workloads give 1,219 crash points, so a single run recovers from
-6,095 crashes. A second test takes every fifth crash point, crashes again at
+crash hit. Four workloads give 888 crash points, so a single run recovers from
+4,440 crashes. (Before part 5, when every commit also wrote the database file,
+they gave 1,220.) A second test takes every fifth crash point, crashes again at
 each operation of the recovery that follows, and checks that the recovery after
 that still gets it right.
 
