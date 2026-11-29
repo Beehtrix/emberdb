@@ -96,6 +96,19 @@ func TestShellZeroRowsAndLastStatement(t *testing.T) {
 	}
 }
 
+// A statement waits for its semicolon, even when it holds a token the parser
+// will reject, such as the dot in 1.5. A line that starts with a dot inside a
+// statement is part of it, not a command. At the end of the input, the last
+// statement runs anyway.
+func TestShellWaitsForSemicolon(t *testing.T) {
+	got := runScript(t, "SELECT 1.5\n.tables\n;\nSELECT 2 AS x;\nSELECT 3.5")
+	decimal := "Error: line 1, column 8: decimal numbers are not supported, only integers\n"
+	want := decimal + "+---+\n| x |\n+---+\n| 2 |\n+---+\n(1 row)\n" + decimal
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
 // The prompts are what the demo in the README shows.
 func TestShellInteractivePrompts(t *testing.T) {
 	d, err := emberdb.Open(filepath.Join(t.TempDir(), "shell.db"))
