@@ -279,3 +279,22 @@ func TestParseExplain(t *testing.T) {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }
+
+// LIKE, DISTINCT and the other words that the parser looks for are not
+// keywords, so it finds them by the text of a name. A name in double quotes
+// is always a name.
+func TestQuotedWordsStayNames(t *testing.T) {
+	if got, want := mustParse(t, `SELECT "like" FROM t WHERE "like" LIKE 'a%'`), "SELECT like FROM t WHERE (like LIKE 'a%')"; got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	cases := []struct{ in, want string }{
+		{`SELECT 'a' "like" 'a'`, "line 1, column 12: expected end of statement, found like"},
+		{`SELECT 'a' NOT "like" 'a'`, "line 1, column 12: expected end of statement, found keyword NOT"},
+		{`SELECT "distinct" a FROM t`, "line 1, column 19: expected end of statement, found a"},
+	}
+	for _, c := range cases {
+		if got := parseError(c.in); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.in, got, c.want)
+		}
+	}
+}

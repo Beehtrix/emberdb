@@ -38,6 +38,9 @@ type Token struct {
 	Kind      TokenKind
 	Text      string
 	Line, Col int
+	// Quoted is set on a name written in double quotes. The parser never
+	// reads such a name as a word of SQL, so "like" can name a column.
+	Quoted bool
 }
 
 // keywords are the reserved words. A name that is one of them has to be

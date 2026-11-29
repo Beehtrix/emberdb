@@ -109,7 +109,7 @@ func (l *lexer) next() (Token, error) {
 		if s == "" {
 			return Token{}, errorAt(line, col, "empty quoted name")
 		}
-		return token(TokIdent, s)
+		return Token{Kind: TokIdent, Text: s, Line: line, Col: col, Quoted: true}, nil
 	case r == '?':
 		l.advance()
 		return token(TokParam, "?")

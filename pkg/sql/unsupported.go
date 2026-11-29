@@ -127,5 +127,8 @@ func nameText(t Token) string {
 	return t.Text
 }
 
-// is reports whether t is of the given kind and has the given text.
-func (t Token) is(kind TokenKind, text string) bool { return t.Kind == kind && t.Text == text }
+// is reports whether t is of the given kind and has the given text. A name in
+// double quotes never matches: "like" is a name, not the operator.
+func (t Token) is(kind TokenKind, text string) bool {
+	return t.Kind == kind && t.Text == text && !t.Quoted
+}

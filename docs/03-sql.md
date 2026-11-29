@@ -225,10 +225,12 @@ line 1, column 30: IN is not supported yet
 The lexer reads `.` even though the parser does not accept it: it can then
 tell `users.name` and `1.5` apart and name what each one is. These hints only
 replace the message of an error the parser reports anyway, so they cannot
-change which statements it accepts. Words like
-GROUP and LEFT are not keywords, so a column can still have that name, and
-the tests check both sides: every hint has a case with its exact message, and
-statements that use those words as names must still parse.
+change which statements it accepts. Words like GROUP and LEFT are not
+keywords, so a column can still have that name, and the tests check both
+sides: every hint has a case with its exact message, and statements that use
+those words as names must still parse. LIKE is not a keyword either. The
+parser reads it as an operator only where an operator can stand, and never
+when it is written in double quotes, so `"like"` is always a name.
 
 ## Printing the tree back
 

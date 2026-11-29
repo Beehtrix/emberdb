@@ -81,6 +81,18 @@ func TestLexDotAndConcat(t *testing.T) {
 	}
 }
 
+// The parser finds words such as LIKE by their text, so a token says whether
+// its name was written in double quotes.
+func TestLexQuotedNames(t *testing.T) {
+	toks, err := Tokenize(`"like" like`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toks[0].Text != "like" || !toks[0].Quoted || toks[1].Text != "like" || toks[1].Quoted {
+		t.Fatalf("tokens = %+v", toks)
+	}
+}
+
 func TestLexErrors(t *testing.T) {
 	cases := []struct{ src, want string }{
 		{"SELECT 'abc", "line 1, column 8: unterminated string"},
