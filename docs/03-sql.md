@@ -31,10 +31,10 @@ BEGIN; COMMIT; ROLLBACK
 ```
 
 Two types, INTEGER and TEXT. Expressions have the usual arithmetic, `||` to
-join strings, comparisons, LIKE, NOT LIKE, AND, OR, NOT, IS NULL, and `?` placeholders for
-values that are bound when the statement runs. There are no joins, subqueries or aggregate
-functions. Each of those would be a project of its own, and none of them
-changes how parsing works.
+join strings, comparisons, LIKE and NOT LIKE, AND, OR, NOT, IS NULL, and `?`
+placeholders for values that are bound when the statement runs. There are no
+joins, subqueries or aggregate functions. Each of those would be a project of
+its own, and none of them changes how parsing works.
 
 ## Cutting text into tokens
 
