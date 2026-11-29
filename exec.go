@@ -161,13 +161,18 @@ func (x *executor) insert(s *sql.Insert) (*Result, error) {
 		}
 		var pk interface{}
 		switch {
-		case t.pk < 0: // hidden rowid
+		case t.pk < 0, row[t.pk] == nil && t.cols[t.pk].typ == sql.TypeInteger:
+			// A hidden rowid, or an INTEGER PRIMARY KEY left out, takes the
+			// next automatic key. The counter stops short of the largest
+			// integer, so it never wraps around.
+			if next == math.MaxInt64 {
+				return nil, fmt.Errorf("table %s has no automatic keys left", t.name)
+			}
 			pk = next
 			next++
-		case row[t.pk] == nil && t.cols[t.pk].typ == sql.TypeInteger:
-			row[t.pk] = next // an INTEGER PRIMARY KEY left out is numbered
-			pk = next
-			next++
+			if t.pk >= 0 {
+				row[t.pk] = pk
+			}
 		default:
 			pk = row[t.pk]
 		}

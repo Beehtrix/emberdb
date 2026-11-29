@@ -2,6 +2,7 @@ package emberdb
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -119,6 +120,58 @@ func TestHiddenRowID(t *testing.T) {
 	mustExec(t, d, "CREATE TABLE log (line TEXT)")
 	mustExec(t, d, "INSERT INTO log VALUES ('b'), ('a'), ('b')")
 	if got := query(t, d, "SELECT * FROM log"); got != "b, a, b" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+// When the counter for automatic keys reaches the largest integer, an INSERT
+// that needs a key from it fails, instead of wrapping around to negative
+// keys, and writes nothing.
+func TestAutomaticKeysRunOut(t *testing.T) {
+	d, _ := openSQL(t)
+	mustExec(t, d, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	mustExec(t, d, "INSERT INTO t VALUES (9223372036854775806, 'a')")
+	want := "table t has no automatic keys left"
+	if got := execErr(d, "INSERT INTO t (v) VALUES ('b')"); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	// The first row has a key of its own, so it would be written if the
+	// check came too late.
+	if got := execErr(d, "INSERT INTO t VALUES (5, 'c'), (NULL, 'd')"); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	mustExec(t, d, "BEGIN")
+	if got := execErr(d, "INSERT INTO t VALUES (6, 'e'), (NULL, 'f')"); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	mustExec(t, d, "COMMIT")
+	if got := query(t, d, "SELECT * FROM t"); got != "9223372036854775806|a" {
+		t.Fatalf("got %s", got)
+	}
+	mustExec(t, d, "INSERT INTO t VALUES (7, 'g')") // explicit keys still work
+
+	// A table without a primary key numbers its rows the same way. Running
+	// that counter out takes too many inserts, so set it directly.
+	mustExec(t, d, "CREATE TABLE log (line TEXT)")
+	tx, err := d.kv.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tb, err := getTable(tx, "log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tb.nextRowID = math.MaxInt64
+	if err := putTable(tx, tb); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := execErr(d, "INSERT INTO log VALUES ('x')"); got != "table log has no automatic keys left" {
+		t.Fatalf("got %q", got)
+	}
+	if got := query(t, d, "SELECT * FROM log"); got != "" {
 		t.Fatalf("got %s", got)
 	}
 }
