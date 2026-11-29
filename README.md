@@ -7,8 +7,9 @@
 A crash-safe embedded database, written from scratch in Go and built to be
 read as much as run. A B+tree in a single file, a write-ahead log,
 transactions, and a test suite that crashes the database at every single file
-operation to prove that recovery works. No dependencies outside the standard
-library. SQL is next.
+operation to prove that recovery works. On top of it sits a hand-written SQL
+parser; running SQL against the store is the next phase. No dependencies
+outside the standard library.
 
 ![A writer process is killed three times; each time recovery keeps every acknowledged transfer and the money still adds up.](docs/crashdemo.svg)
 
@@ -21,6 +22,9 @@ Each phase comes with an article that walks through the code:
 2. [Surviving a crash](docs/02-durability.md): the write-ahead log, commit and
    recovery, what to do when fsync fails, and the crash simulator that tests
    all of it.
+3. [From SQL text to a tree](docs/03-sql.md): a hand-written lexer and parser,
+   precedence climbing, error messages that point at the problem, and a fuzzer
+   that checks every parsed statement prints back to itself.
 
 ## Use it
 
@@ -54,6 +58,9 @@ The API lives in `pkg/db`:
 - Checkpoints that keep the log small, and a free list that reuses the pages
   deletes give back
 - Files written by phase one open as they are
+- A SQL parser in `pkg/sql` for `CREATE TABLE`, `DROP TABLE`, `INSERT`,
+  `SELECT`, `UPDATE`, `DELETE` and transactions, with `?` placeholders; the
+  statements are parsed but not run yet
 
 ## Guarantees and assumptions
 
@@ -104,7 +111,7 @@ more transfer than was acknowledged.
 
 - [x] Phase 1: pager and B+tree
 - [x] Phase 2: write-ahead log, transactions and crash recovery
-- [ ] Phase 3: SQL frontend (lexer, parser, AST)
+- [x] Phase 3: SQL frontend (lexer, parser, syntax tree)
 - [ ] Phase 4: query planner and executor (`CREATE TABLE`, `INSERT`, `SELECT ... WHERE`, `DELETE`)
 - [ ] Phase 5: concurrent transactions with MVCC
 - [ ] Phase 6: SQL injection seen from the parser, parameterized queries, isolation
@@ -112,7 +119,7 @@ more transfer than was acknowledged.
 ## Deliberately out of scope (for now)
 
 - No server; this is embedded, like SQLite
-- No SQL yet; that is the next phase
+- SQL is parsed but not executed yet; that is the next phase
 - No concurrent transactions or snapshot reads; those come with MVCC
 - The file never shrinks: freed pages are reused, not returned
 - No overflow pages: a key and value together can take up to a third of a page
@@ -132,6 +139,7 @@ to run the tests and what a change needs.
     pkg/btree          B+tree: nodes, split, delete/merge, scan, invariant checks
     pkg/wal            write-ahead log of full page images
     pkg/db             transactions, commit, checkpoints, recovery
+    pkg/sql            SQL lexer, parser and syntax tree
     internal/crashfs   in-memory file system that simulates crashes, for tests
     internal/bank      bank transfer workload for the kill test and the demo
     cmd/crashdemo      kill-and-recover demo
