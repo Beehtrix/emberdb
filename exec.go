@@ -22,6 +22,9 @@ type executor struct {
 }
 
 func (x *executor) exec(st sql.Stmt) (*Result, error) {
+	if err := checkCalls(st); err != nil {
+		return nil, err
+	}
 	switch s := st.(type) {
 	case *sql.CreateTable:
 		return x.createTable(s)
@@ -53,16 +56,28 @@ func (x *executor) explain(s *sql.Explain) (*Result, error) {
 	}
 	switch st := s.Stmt.(type) {
 	case *sql.Select:
+		aggregate := isAggregateQuery(st)
+		var t *table
 		if st.From == "" {
 			lines = append(lines, "CONSTANT ROW")
 		} else {
-			t, err := describe(st.From, st.Where)
-			if err != nil {
+			var err error
+			if t, err = describe(st.From, st.Where); err != nil {
 				return nil, err
 			}
-			if needsSort(st, t) {
-				lines = append(lines, "SORT")
+		}
+		if aggregate {
+			if err := checkGrouping(st, t); err != nil {
+				return nil, err
 			}
+			if len(st.GroupBy) > 0 {
+				lines = append(lines, "GROUP BY")
+			} else {
+				lines = append(lines, "AGGREGATE")
+			}
+		}
+		if t != nil && (aggregate && len(st.OrderBy) > 0 || !aggregate && needsSort(st, t)) {
+			lines = append(lines, "SORT")
 		}
 		if st.Limit != nil {
 			lines = append(lines, "LIMIT")
@@ -496,11 +511,22 @@ func (x *executor) selectRows(s *sql.Select) (*Result, error) {
 		need = offset + limit
 	}
 
+	aggregate := isAggregateQuery(s)
+	if aggregate {
+		if err := checkGrouping(s, t); err != nil {
+			return nil, err
+		}
+	}
+
 	type outRow struct{ vals, keys []interface{} }
 	var out []outRow
+	// Groups come out in the order of their GROUP BY values, not of the
+	// primary key, so an aggregate query sorts for any ORDER BY.
 	sorting := needsSort(s, t)
-	emit := func(row []interface{}) (bool, error) {
-		en := &env{t: t, row: row, params: x.params}
+	if aggregate {
+		sorting = len(s.OrderBy) > 0
+	}
+	emit := func(en *env) (bool, error) {
 		vals, err := project(s, en)
 		if err != nil {
 			return false, err
@@ -516,6 +542,19 @@ func (x *executor) selectRows(s *sql.Select) (*Result, error) {
 		// as soon as it has enough of them.
 		return sorting || need < 0 || int64(len(out)) < need, nil
 	}
+	// Without aggregates every row goes straight out; with them, rows go
+	// into groups, and the groups go out once all rows are in.
+	var agg *aggregation
+	take := func(row []interface{}) (bool, error) {
+		en := &env{t: t, row: row, params: x.params}
+		if agg != nil {
+			return true, agg.add(en)
+		}
+		return emit(en)
+	}
+	if aggregate {
+		agg = newAggregation(s)
+	}
 	if t == nil {
 		keep := true
 		if s.Where != nil {
@@ -528,14 +567,34 @@ func (x *executor) selectRows(s *sql.Select) (*Result, error) {
 			}
 		}
 		if keep {
-			if _, err := emit(nil); err != nil {
+			if _, err := take(nil); err != nil {
 				return nil, err
 			}
 		}
 	} else if err := x.rows(t, s.Where, func(_ []byte, row []interface{}) (bool, error) {
-		return emit(row)
+		return take(row)
 	}); err != nil {
 		return nil, err
+	}
+	if agg != nil {
+		for _, en := range agg.result(t, x.params) {
+			if s.Having != nil {
+				v, err := eval(s.Having, en)
+				if err != nil {
+					return nil, err
+				}
+				if ok, err := truth(v); err != nil {
+					return nil, err
+				} else if !ok {
+					continue
+				}
+			}
+			if more, err := emit(en); err != nil {
+				return nil, err
+			} else if !more {
+				break
+			}
+		}
 	}
 
 	if sorting {

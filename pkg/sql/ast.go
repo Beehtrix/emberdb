@@ -72,6 +72,8 @@ type Select struct {
 	Items   []SelectItem
 	From    string
 	Where   Expr
+	GroupBy []Expr
+	Having  Expr
 	OrderBy []OrderItem
 	Limit   Expr
 	Offset  Expr
@@ -152,6 +154,13 @@ type IsNull struct {
 	Not bool
 }
 
+// FuncCall is a call of a function: name(args), or name(*) when Star is set.
+type FuncCall struct {
+	Name string
+	Args []Expr
+	Star bool
+}
+
 // In is x IN (a, b, ...), or x NOT IN (...) when Not is set.
 type In struct {
 	X    Expr
@@ -219,6 +228,7 @@ func (*Unary) expr()     {}
 func (*Binary) expr()    {}
 func (*IsNull) expr()    {}
 func (*In) expr()        {}
+func (*FuncCall) expr()  {}
 func (*Between) expr()   {}
 
 func (s *CreateTable) String() string {
@@ -288,6 +298,17 @@ func (s *Select) String() string {
 	if s.Where != nil {
 		b.WriteString(" WHERE " + s.Where.String())
 	}
+	for i, g := range s.GroupBy {
+		if i == 0 {
+			b.WriteString(" GROUP BY ")
+		} else {
+			b.WriteString(", ")
+		}
+		b.WriteString(g.String())
+	}
+	if s.Having != nil {
+		b.WriteString(" HAVING " + s.Having.String())
+	}
 	for i, o := range s.OrderBy {
 		if i == 0 {
 			b.WriteString(" ORDER BY ")
@@ -355,6 +376,17 @@ func (e *IsNull) String() string {
 		return "(" + e.X.String() + " IS NOT NULL)"
 	}
 	return "(" + e.X.String() + " IS NULL)"
+}
+
+func (e *FuncCall) String() string {
+	if e.Star {
+		return QuoteIdent(e.Name) + "(*)"
+	}
+	args := make([]string, len(e.Args))
+	for i, a := range e.Args {
+		args[i] = a.String()
+	}
+	return QuoteIdent(e.Name) + "(" + strings.Join(args, ", ") + ")"
 }
 
 func (e *In) String() string {

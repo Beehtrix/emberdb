@@ -446,6 +446,27 @@ func (p *parser) selectStmt() (Stmt, error) {
 	if s.Where, err = p.where(); err != nil {
 		return nil, err
 	}
+	// GROUP and HAVING are not keywords, so a column can still be called
+	// either.
+	if p.peek().is(TokIdent, "group") && p.at(1).is(TokKeyword, "BY") {
+		p.pos += 2
+		for {
+			e, err := p.expr()
+			if err != nil {
+				return nil, err
+			}
+			s.GroupBy = append(s.GroupBy, e)
+			if !p.acceptOp(",") {
+				break
+			}
+		}
+	}
+	if p.peek().is(TokIdent, "having") {
+		p.next()
+		if s.Having, err = p.expr(); err != nil {
+			return nil, err
+		}
+	}
 	if p.acceptKeyword("ORDER") {
 		if err := p.expectKeyword("BY"); err != nil {
 			return nil, err
@@ -713,6 +734,38 @@ func (p *parser) exprAbove(min int) (Expr, int, error) {
 	}
 }
 
+// call parses the arguments of a call of the named function: (*), or one
+// expression or more. Function names are not keywords: a name is a function
+// only when a parenthesis follows it.
+func (p *parser) call(name string) (Expr, int, error) {
+	p.next() // (
+	f := &FuncCall{Name: name}
+	if p.isOp("*") && p.at(1).is(TokOp, ")") {
+		p.pos += 2
+		f.Star = true
+		return f, 1, nil
+	}
+	if d := p.peek(); d.is(TokIdent, "distinct") && p.startsResult(1) {
+		return nil, 0, p.errorAt(d, "DISTINCT inside a function is not supported yet")
+	}
+	height := 0
+	for {
+		e, h, err := p.exprAbove(precOr)
+		if err != nil {
+			return nil, 0, err
+		}
+		f.Args = append(f.Args, e)
+		height = max(height, h)
+		if !p.acceptOp(",") {
+			break
+		}
+	}
+	if err := p.expectOp(")"); err != nil {
+		return nil, 0, err
+	}
+	return f, height + 1, nil
+}
+
 // primary parses a literal, a column name, a placeholder or a parenthesized
 // expression, and returns it with its height.
 func (p *parser) primary() (Expr, int, error) {
@@ -735,7 +788,7 @@ func (p *parser) primary() (Expr, int, error) {
 	case t.Kind == TokIdent:
 		p.next()
 		if p.isOp("(") {
-			return nil, 0, p.errorAt(t, "functions such as %s are not supported yet", strings.ToUpper(t.Text))
+			return p.call(t.Text)
 		}
 		return &ColumnRef{Name: t.Text}, 0, nil
 	case p.acceptKeyword("NULL"):

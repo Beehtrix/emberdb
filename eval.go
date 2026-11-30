@@ -11,11 +11,13 @@ import (
 
 // env is what an expression is evaluated against: a row of a table (no
 // table for a SELECT without FROM) and the values of the statement's
-// parameters.
+// parameters. In an aggregate query, the row is the first of a group and
+// aggs holds the values of the aggregate functions over the group.
 type env struct {
 	t      *table
 	row    []interface{}
 	params []interface{}
+	aggs   map[*sql.FuncCall]interface{}
 }
 
 var (
@@ -113,6 +115,15 @@ func eval(e sql.Expr, en *env) (interface{}, error) {
 		return evalUnary(e, en)
 	case *sql.Binary:
 		return evalBinary(e, en)
+	case *sql.FuncCall:
+		if !isAggregate(e) {
+			return evalScalar(e, en)
+		}
+		v, ok := en.aggs[e]
+		if !ok {
+			return nil, fmt.Errorf("emberdb: %s outside an aggregate query", e.Name)
+		}
+		return v, nil
 	case *sql.In:
 		return evalIn(e, en)
 	case *sql.Between:

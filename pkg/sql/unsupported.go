@@ -2,8 +2,8 @@ package sql
 
 import "strings"
 
-// When parsing stops at SQL that emberdb does not support yet, such as GROUP
-// BY or a function call, the error says so instead of only naming the token
+// When parsing stops at SQL that emberdb does not support yet, such as a
+// join or UNION, the error says so instead of only naming the token
 // it did not expect. The hints here replace the message of an error the
 // parser reports anyway, so the statements it accepts are the same with or
 // without them. Since none of these words are keywords, they still work as
@@ -11,7 +11,7 @@ import "strings"
 
 // notYet names the pieces of SQL that a single word starts.
 var notYet = map[string]string{
-	"having": "HAVING", "union": "UNION", "intersect": "INTERSECT", "except": "EXCEPT",
+	"union": "UNION", "intersect": "INTERSECT", "except": "EXCEPT",
 	"glob": "GLOB", "regexp": "REGEXP",
 	"returning": "RETURNING", "collate": "COLLATE", "default": "DEFAULT",
 	"check": "CHECK", "references": "REFERENCES", "unique": "UNIQUE",
@@ -77,8 +77,6 @@ func (p *parser) hint() (Token, string) {
 			}
 		}
 		switch {
-		case w == "group" && next.is(TokKeyword, "BY"):
-			return t, "GROUP BY is not supported yet"
 		case w == "join" || joinWords[w] && (next.is(TokIdent, "join") || next.is(TokIdent, "outer") && p.at(2).is(TokIdent, "join")):
 			return t, "joins are not supported yet"
 		case w == "on" && next.is(TokIdent, "conflict"):

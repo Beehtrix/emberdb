@@ -164,13 +164,9 @@ func TestParseStatementErrors(t *testing.T) {
 // at where the unsupported part starts.
 func TestParseUnsupported(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{"SELECT COUNT(*) FROM t", "line 1, column 8: functions such as COUNT are not supported yet"},
-		{"SELECT a FROM t WHERE length(a) > 3", "line 1, column 23: functions such as LENGTH are not supported yet"},
-		{"INSERT INTO t VALUES (lower('A'))", "line 1, column 23: functions such as LOWER are not supported yet"},
+		{"SELECT count(DISTINCT a) FROM t", "line 1, column 14: DISTINCT inside a function is not supported yet"},
 		{"SELECT DISTINCT a FROM t", "line 1, column 8: DISTINCT is not supported yet"},
 		{"SELECT DISTINCT * FROM t", "line 1, column 8: DISTINCT is not supported yet"},
-		{"SELECT a FROM t GROUP BY a", "line 1, column 17: GROUP BY is not supported yet"},
-		{"SELECT a FROM t HAVING a > 1", "line 1, column 17: HAVING is not supported yet"},
 		{"SELECT * FROM a JOIN b ON a.id = b.id", "line 1, column 17: joins are not supported yet"},
 		{"SELECT * FROM a LEFT OUTER JOIN b", "line 1, column 17: joins are not supported yet"},
 		{"SELECT * FROM a, b", "line 1, column 16: joins are not supported yet"},
@@ -179,6 +175,7 @@ func TestParseUnsupported(t *testing.T) {
 		{"SELECT * FROM users u JOIN orders o ON u.id = o.user_id", "line 1, column 23: joins are not supported yet"},
 		{"SELECT a FROM t UNION SELECT b FROM u", "line 1, column 17: UNION is not supported yet"},
 		{"SELECT * FROM t WHERE id IN (SELECT id FROM u)", "line 1, column 30: subqueries are not supported yet"},
+		{"SELECT * FROM users WHERE id IN (SELECT user_id FROM orders)", "line 1, column 34: subqueries are not supported yet"},
 		{"SELECT (SELECT 1)", "line 1, column 9: subqueries are not supported yet"},
 		{"SELECT u.name FROM u", "line 1, column 8: qualified names such as u.name are not supported yet"},
 		{"SELECT 1.5", "line 1, column 8: decimal numbers are not supported, only integers"},
@@ -204,7 +201,7 @@ func TestParseUnsupported(t *testing.T) {
 		{"CREATE TABLE t (a INTEGER, PRIMARY KEY (a))",
 			"line 1, column 28: a separate PRIMARY KEY (...) is not supported yet; write PRIMARY KEY after the column's type"},
 		{"SELECT a FROM t ORDER BY a COLLATE nocase", "line 1, column 28: COLLATE is not supported yet"},
-		{"EXPLAIN SELECT COUNT(*) FROM t", "line 1, column 16: functions such as COUNT are not supported yet"},
+		{"EXPLAIN SELECT max(DISTINCT a) FROM t", "line 1, column 20: DISTINCT inside a function is not supported yet"},
 	}
 	for _, c := range cases {
 		if got := parseError(c.in); got != c.want {
@@ -213,7 +210,7 @@ func TestParseUnsupported(t *testing.T) {
 	}
 	// A script stops at the same place.
 	for _, c := range []struct{ in, want string }{
-		{"SELECT a FROM t GROUP BY a; SELECT 1", "line 1, column 17: GROUP BY is not supported yet"},
+		{"SELECT count(DISTINCT a) FROM t; SELECT 1", "line 1, column 14: DISTINCT inside a function is not supported yet"},
 	} {
 		_, err := ParseAll(c.in)
 		if err == nil || err.Error() != c.want {
@@ -325,6 +322,35 @@ func TestParseInBetween(t *testing.T) {
 		{"SELECT a BETWEEN 1 AND 2 BETWEEN 3 AND 4", "line 1, column 26: comparison operators cannot be chained"},
 		{"SELECT a LIKE 'x' NOT IN (1)", "line 1, column 19: comparison operators cannot be chained"},
 		{"SELECT a \"in\" (1)", "line 1, column 10: expected end of statement, found in"},
+	} {
+		if got := parseError(c.in); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.in, got, c.want)
+		}
+	}
+}
+
+func TestParseFunctionsAndGroups(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"SELECT count(*) FROM t", "SELECT count(*) FROM t"},
+		{"SELECT COUNT(*), Max(a + 1) FROM t", "SELECT count(*), max((a + 1)) FROM t"},
+		{"SELECT coalesce(a, b, 0), lower(name)", "SELECT coalesce(a, b, 0), lower(name)"},
+		{"SELECT a, sum(b) FROM t WHERE c GROUP BY a HAVING sum(b) > 1 ORDER BY 2 DESC LIMIT 3",
+			"SELECT a, sum(b) FROM t WHERE c GROUP BY a HAVING (sum(b) > 1) ORDER BY 2 DESC LIMIT 3"},
+		{"SELECT a FROM t GROUP BY a, b + 1", "SELECT a FROM t GROUP BY a, (b + 1)"},
+		{"SELECT 1 HAVING 1", "SELECT 1 HAVING 1"},
+		{"SELECT count FROM t", "SELECT count FROM t"},
+		{"SELECT group, having FROM t GROUP BY group HAVING having", "SELECT group, having FROM t GROUP BY group HAVING having"},
+		{"SELECT count(distinct) FROM t", "SELECT count(distinct) FROM t"},
+	} {
+		if got := mustParse(t, c.in); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.in, got, c.want)
+		}
+	}
+	for _, c := range []struct{ in, want string }{
+		{"SELECT count()", "line 1, column 14: expected an expression, found )"},
+		{"SELECT count(a", "line 1, column 15: expected ), found end of input"},
+		{"SELECT a FROM t GROUP BY", "line 1, column 25: expected an expression, found end of input"},
+		{"SELECT a FROM t HAVING", "line 1, column 23: expected an expression, found end of input"},
 	} {
 		if got := parseError(c.in); got != c.want {
 			t.Errorf("%s\n got  %s\n want %s", c.in, got, c.want)

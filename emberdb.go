@@ -231,40 +231,50 @@ func bindParams(st sql.Stmt, args []interface{}) ([]interface{}, error) {
 // numbered from 1 in order, so this is the highest number.
 func countParams(st sql.Stmt) int {
 	n := 0
-	visit := func(e sql.Expr) {
+	// EXPLAIN does not run its statement, so it takes no values.
+	eachExpr(st, func(e sql.Expr, _ string) {
 		walkExpr(e, func(e sql.Expr) {
 			if p, ok := e.(*sql.Param); ok && p.Index > n {
 				n = p.Index
 			}
 		})
-	}
+	})
+	return n
+}
+
+// eachExpr calls fn for every expression a statement has at the top of a
+// clause, with the clause's name. The name is empty where an aggregate
+// function may stand: the results, HAVING and ORDER BY of a SELECT.
+func eachExpr(st sql.Stmt, fn func(e sql.Expr, place string)) {
 	switch s := st.(type) {
 	case *sql.Select:
 		for _, item := range s.Items {
-			visit(item.Expr)
+			fn(item.Expr, "")
 		}
-		visit(s.Where)
+		fn(s.Where, "WHERE")
+		for _, g := range s.GroupBy {
+			fn(g, "GROUP BY")
+		}
+		fn(s.Having, "")
 		for _, o := range s.OrderBy {
-			visit(o.Expr)
+			fn(o.Expr, "")
 		}
-		visit(s.Limit)
-		visit(s.Offset)
+		fn(s.Limit, "LIMIT")
+		fn(s.Offset, "OFFSET")
 	case *sql.Insert:
 		for _, row := range s.Rows {
 			for _, e := range row {
-				visit(e)
+				fn(e, "INSERT")
 			}
 		}
 	case *sql.Update:
 		for _, a := range s.Set {
-			visit(a.Value)
+			fn(a.Value, "UPDATE")
 		}
-		visit(s.Where)
+		fn(s.Where, "WHERE")
 	case *sql.Delete:
-		visit(s.Where)
+		fn(s.Where, "WHERE")
 	}
-	// EXPLAIN does not run its statement, so it takes no values.
-	return n
 }
 
 // walkExpr calls fn for e and every expression inside it.
@@ -273,22 +283,26 @@ func walkExpr(e sql.Expr, fn func(sql.Expr)) {
 		return
 	}
 	fn(e)
+	for _, c := range children(e) {
+		walkExpr(c, fn)
+	}
+}
+
+// children returns the expressions directly inside e.
+func children(e sql.Expr) []sql.Expr {
 	switch e := e.(type) {
 	case *sql.Unary:
-		walkExpr(e.X, fn)
+		return []sql.Expr{e.X}
 	case *sql.Binary:
-		walkExpr(e.L, fn)
-		walkExpr(e.R, fn)
+		return []sql.Expr{e.L, e.R}
 	case *sql.IsNull:
-		walkExpr(e.X, fn)
+		return []sql.Expr{e.X}
 	case *sql.In:
-		walkExpr(e.X, fn)
-		for _, x := range e.List {
-			walkExpr(x, fn)
-		}
+		return append([]sql.Expr{e.X}, e.List...)
 	case *sql.Between:
-		walkExpr(e.X, fn)
-		walkExpr(e.Lo, fn)
-		walkExpr(e.Hi, fn)
+		return []sql.Expr{e.X, e.Lo, e.Hi}
+	case *sql.FuncCall:
+		return e.Args
 	}
+	return nil
 }
