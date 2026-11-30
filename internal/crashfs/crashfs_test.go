@@ -229,3 +229,59 @@ func TestReadsAndOpCounting(t *testing.T) {
 		}
 	}
 }
+
+func TestLockHeldUntilClose(t *testing.T) {
+	fs := New()
+	a, b, other := open(t, fs, "f"), open(t, fs, "f"), open(t, fs, "g")
+	ops := fs.Ops()
+	if err := a.Lock(); err != nil {
+		t.Fatalf("first Lock: %v", err)
+	}
+	if err := b.Lock(); !errors.Is(err, vfs.ErrLocked) {
+		t.Fatalf("Lock through a second handle = %v, want vfs.ErrLocked", err)
+	}
+	if err := other.Lock(); err != nil {
+		t.Fatalf("Lock on another file: %v", err)
+	}
+	if n := fs.Ops() - ops; n != 0 {
+		t.Fatalf("locking counted %d operations, want none", n)
+	}
+	a.Close()
+	if err := b.Lock(); err != nil {
+		t.Fatalf("Lock after the holder closed: %v", err)
+	}
+}
+
+func TestRestartDropsLocks(t *testing.T) {
+	fs := New()
+	f := open(t, fs, "f")
+	write(t, f, "x", 0)
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.SyncDir("."); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	r := fs.Restart(lose)
+	if got := content(t, r, "f"); got != "x" {
+		t.Fatalf("file after restart = %q, want %q", got, "x")
+	}
+	if err := open(t, r, "f").Lock(); err != nil {
+		t.Fatalf("Lock after a restart: %v", err)
+	}
+}
+
+func TestLockAfterCrash(t *testing.T) {
+	fs := New()
+	f := open(t, fs, "f")
+	fs.CrashAfter(1)
+	if _, err := f.WriteAt([]byte("x"), 0); !errors.Is(err, ErrCrashed) {
+		t.Fatalf("write at the crash point = %v, want ErrCrashed", err)
+	}
+	if err := f.Lock(); !errors.Is(err, ErrCrashed) {
+		t.Fatalf("Lock after the crash = %v, want ErrCrashed", err)
+	}
+}

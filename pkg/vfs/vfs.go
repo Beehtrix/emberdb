@@ -3,13 +3,24 @@
 // that simulates crashes and power loss.
 package vfs
 
-// File is the subset of *os.File the storage layers need.
+import "errors"
+
+// ErrLocked is returned by File.Lock when another handle holds the lock.
+var ErrLocked = errors.New("vfs: file is locked by another handle")
+
+// File is what the storage layers need from an open file: the methods of
+// *os.File they use, and a lock.
 type File interface {
 	ReadAt(p []byte, off int64) (int, error)
 	WriteAt(p []byte, off int64) (int, error)
 	Sync() error
 	Truncate(size int64) error
 	Size() (int64, error)
+	// Lock takes an exclusive lock on the file for this handle, without
+	// waiting: if another handle holds it, in this process or another, Lock
+	// returns ErrLocked. Closing the handle releases the lock. The lock only
+	// keeps out other lockers; it does not stop reads or writes.
+	Lock() error
 	Close() error
 }
 

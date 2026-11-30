@@ -46,6 +46,9 @@ var (
 	// ErrBusy is the error of a statement that waited too long for another
 	// write transaction to end.
 	ErrBusy = db.ErrBusy
+	// ErrLocked is returned by Open when the database is already open, in
+	// this process or another.
+	ErrLocked = db.ErrLocked
 )
 
 var (
@@ -62,7 +65,8 @@ type Result struct {
 	RowsAffected int
 }
 
-// Open opens the database at path, creating it if it does not exist.
+// Open opens the database at path, creating it if it does not exist. It fails
+// with ErrLocked while another DB, in this process or another, has it open.
 func Open(path string) (*DB, error) {
 	kv, err := db.Open(path, nil)
 	if err != nil {

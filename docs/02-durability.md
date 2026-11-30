@@ -311,7 +311,9 @@ losses. A kill never loses the page cache, and a power loss does.
 
 - It trusts `fsync`. Some disks report writes as done while they are still in a
   volatile cache. No software can be crash-safe on such a disk.
-- Only one process may open a database, and nothing enforces that yet.
+- One process at a time. `Open` locks the database file, so a second `Open`,
+  even from the same process, fails with `ErrLocked` instead of quietly losing
+  commits.
 - A transaction lives in memory until it commits, and only one can be open at a
   time.
 - The file never shrinks. Freed pages are reused, but not given back.

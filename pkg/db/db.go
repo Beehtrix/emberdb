@@ -15,8 +15,8 @@
 // A DB is safe for concurrent use by many goroutines; a Tx is for one
 // goroutine. Read transactions never wait. Write transactions take turns:
 // Begin waits for the open one to end, up to Options.BusyTimeout, so a
-// goroutine that holds a write transaction must not start another one. Only
-// one process may have a database open.
+// goroutine that holds a write transaction must not start another one. Open
+// locks the database file, so only one DB, in one process, can have it open.
 package db
 
 import (
@@ -52,6 +52,7 @@ var (
 	ErrFailed      = errors.New("emberdb: database failed after an I/O error; close and reopen it")
 	ErrClosed      = errors.New("emberdb: database is closed")
 	ErrWALMismatch = errors.New("emberdb: write-ahead log does not belong to this database file")
+	ErrLocked      = errors.New("emberdb: database is locked: it is already open, in this process or another")
 )
 
 // Options configures Open. The zero value gives the defaults.
@@ -103,7 +104,9 @@ type DB struct {
 }
 
 // Open opens the database at path, creating it if it does not exist. The log
-// lives next to it at path + ".wal".
+// lives next to it at path + ".wal". Open locks the database file until Close:
+// while one DB has it open, another Open of it, from this process or another,
+// fails with ErrLocked.
 func Open(path string, opts *Options) (*DB, error) {
 	var o Options
 	if opts != nil {
@@ -123,6 +126,16 @@ func Open(path string, opts *Options) (*DB, error) {
 	}
 	dbf, createdDB, err := o.fs.OpenFile(path)
 	if err != nil {
+		return nil, err
+	}
+	// Lock before anything reads or writes the files. Two DBs on the same
+	// files would overwrite each other's pages and lose commits without an
+	// error.
+	if err := dbf.Lock(); err != nil {
+		dbf.Close()
+		if errors.Is(err, vfs.ErrLocked) {
+			return nil, ErrLocked
+		}
 		return nil, err
 	}
 	walf, createdWAL, err := o.fs.OpenFile(path + ".wal")
@@ -456,10 +469,10 @@ func (d *DB) Checkpoint() error {
 	return nil
 }
 
-// Close checkpoints and closes the files; after a failure it only closes
-// them. Transactions still open can no longer read, a write transaction
-// still open is not committed, and goroutines waiting in Begin get
-// ErrClosed. Close waits for a commit under way to finish.
+// Close checkpoints and closes the files, which releases the lock; after a
+// failure it only closes them. Transactions still open can no longer read, a
+// write transaction still open is not committed, and goroutines waiting in
+// Begin get ErrClosed. Close waits for a commit under way to finish.
 func (d *DB) Close() error {
 	d.mu.Lock()
 	if d.closed {

@@ -103,13 +103,13 @@ Each layer comes with an article that walks through its code:
   crash-safe on those.
 - On Windows a directory cannot be synced, so emberdb relies on NTFS to make a
   new file's directory entry durable when the file itself is flushed.
-- One process at a time; inside it, any number of goroutines. Nothing
-  enforces the first part yet: a second process that opens the file starts
-  the log over under the first one, which then loses commits and can read
-  damaged pages without an error ([#15](https://github.com/retgere5/emberdb/issues/15)).
-  One write transaction is open at a time, and its changes are kept in
-  memory until it commits. A read transaction that stays open keeps the log
-  from starting over, so the log grows until it ends.
+- One process at a time; inside it, any number of goroutines. `Open` locks
+  the database file, so a second `Open` of it, from another process or the
+  same one, fails with `ErrLocked` until the first is closed. The lock is
+  `flock` on Linux, macOS and the BSDs and `LockFileEx` on Windows; other
+  systems get no lock. One write transaction is open at a time, and its
+  changes are kept in memory until it commits. A read transaction that stays
+  open keeps the log from starting over, so the log grows until it ends.
 - The log lives next to the database as `<name>.wal`. Do not delete it after a
   crash, and do not mix the files of different databases.
 

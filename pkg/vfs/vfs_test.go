@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -74,5 +75,43 @@ func TestOSFileReadWriteTruncateSize(t *testing.T) {
 func TestOSSyncDir(t *testing.T) {
 	if err := OS.SyncDir(t.TempDir()); err != nil {
 		t.Fatalf("SyncDir: %v", err)
+	}
+}
+
+func TestOSLockConflicts(t *testing.T) {
+	if !lockSupported {
+		t.Skip("no file lock on this platform")
+	}
+	path := filepath.Join(t.TempDir(), "f")
+	a, _, err := OS.OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, _, err := OS.OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	if err := a.Lock(); err != nil {
+		t.Fatalf("first Lock: %v", err)
+	}
+	if err := b.Lock(); !errors.Is(err, ErrLocked) {
+		t.Fatalf("Lock through a second handle = %v, want ErrLocked", err)
+	}
+	// The lock keeps out other lockers only: reads and writes go on.
+	if _, err := b.WriteAt([]byte("b"), 0); err != nil {
+		t.Fatalf("write through the other handle: %v", err)
+	}
+	buf := make([]byte, 1)
+	if _, err := a.ReadAt(buf, 0); err != nil || buf[0] != 'b' {
+		t.Fatalf("read through the locking handle: %q, %v", buf, err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Lock(); err != nil {
+		t.Fatalf("Lock after the holder closed: %v", err)
 	}
 }

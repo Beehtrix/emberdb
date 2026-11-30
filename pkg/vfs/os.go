@@ -32,3 +32,6 @@ func (f osFile) Size() (int64, error) {
 	}
 	return info.Size(), nil
 }
+
+// Lock takes the platform's file lock; see lockFile.
+func (f osFile) Lock() error { return lockFile(f.File) }

@@ -293,5 +293,5 @@ cache yet, and a cache would buy back far more than the locks cost.
 The limits are the ones the design implies. Writers take turns. A long read
 transaction keeps the log from starting over. And the version index lives in
 the memory of one process, so a second process opening the same file would
-not see it. That makes [issue #15](https://github.com/retgere5/emberdb/issues/15),
-a lock on the file, more pressing than before.
+not see it. That is why `Open` locks the database file: a second `Open`, from
+another process or the same one, fails with `ErrLocked`.
