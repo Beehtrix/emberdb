@@ -281,5 +281,14 @@ func walkExpr(e sql.Expr, fn func(sql.Expr)) {
 		walkExpr(e.R, fn)
 	case *sql.IsNull:
 		walkExpr(e.X, fn)
+	case *sql.In:
+		walkExpr(e.X, fn)
+		for _, x := range e.List {
+			walkExpr(x, fn)
+		}
+	case *sql.Between:
+		walkExpr(e.X, fn)
+		walkExpr(e.Lo, fn)
+		walkExpr(e.Hi, fn)
 	}
 }

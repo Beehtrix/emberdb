@@ -19,53 +19,82 @@ import (
 
 // Access paths.
 const (
-	accessScan  = iota // every row of the table
-	accessPoint        // the row whose key equals eq
-	accessRange        // the rows whose key lies between lo and hi
+	accessScan   = iota // every row of the table
+	accessPoint         // the row whose key equals eq
+	accessPoints        // the rows whose keys are in the list
+	accessRange         // the rows whose key lies between lo and hi
 )
 
 type access struct {
 	kind           int
-	eq, lo, hi     sql.Expr // constants; lo and hi may be nil for an open end
+	eq, lo, hi     sql.Expr   // constants; lo and hi may be nil for an open end
+	list           []sql.Expr // constants
 	loIncl, hiIncl bool
 }
 
 // chooseAccess picks the access path for a WHERE clause. It looks at the
 // terms joined by AND at the top of the clause, and uses those that compare
-// the primary key column itself with a constant: an expression without
-// column references, such as 5, ? or ? + 1.
+// the primary key column itself with constants: expressions without column
+// references, such as 5, ? or ? + 1. One key is best, then a list of keys
+// from IN, then a range from comparisons and BETWEEN.
 func chooseAccess(t *table, where sql.Expr) access {
 	a := access{kind: accessScan}
 	if t.pk < 0 {
 		return a
 	}
 	key := t.cols[t.pk].name
+	var list []sql.Expr
 	for _, term := range conjuncts(where) {
-		b, ok := term.(*sql.Binary)
-		if !ok {
-			continue
-		}
-		op, val, ok := keyComparison(b, key)
-		if !ok {
-			continue
-		}
-		switch op {
-		case sql.OpEq:
-			return access{kind: accessPoint, eq: val}
-		case sql.OpGt, sql.OpGe:
-			if a.lo == nil {
-				a.lo, a.loIncl = val, op == sql.OpGe
+		switch e := term.(type) {
+		case *sql.In:
+			if list == nil && !e.Not && isColumn(e.X, key) && constants(e.List...) {
+				list = e.List
 			}
-		case sql.OpLt, sql.OpLe:
-			if a.hi == nil {
-				a.hi, a.hiIncl = val, op == sql.OpLe
+		case *sql.Between:
+			if !e.Not && isColumn(e.X, key) && constants(e.Lo, e.Hi) {
+				if a.lo == nil {
+					a.lo, a.loIncl = e.Lo, true
+				}
+				if a.hi == nil {
+					a.hi, a.hiIncl = e.Hi, true
+				}
+			}
+		case *sql.Binary:
+			op, val, ok := keyComparison(e, key)
+			if !ok {
+				continue
+			}
+			switch op {
+			case sql.OpEq:
+				return access{kind: accessPoint, eq: val}
+			case sql.OpGt, sql.OpGe:
+				if a.lo == nil {
+					a.lo, a.loIncl = val, op == sql.OpGe
+				}
+			case sql.OpLt, sql.OpLe:
+				if a.hi == nil {
+					a.hi, a.hiIncl = val, op == sql.OpLe
+				}
 			}
 		}
+	}
+	if list != nil {
+		return access{kind: accessPoints, list: list}
 	}
 	if a.lo != nil || a.hi != nil {
 		a.kind = accessRange
 	}
 	return a
+}
+
+// constants reports whether none of the expressions refers to a column.
+func constants(es ...sql.Expr) bool {
+	for _, e := range es {
+		if hasColumnRef(e) {
+			return false
+		}
+	}
+	return true
 }
 
 // conjuncts splits a WHERE clause at its top-level ANDs.
@@ -111,6 +140,12 @@ func (a access) describe(t *table) string {
 	switch a.kind {
 	case accessPoint:
 		return "SEARCH " + t.name + " USING PRIMARY KEY (" + sql.QuoteIdent(t.cols[t.pk].name) + " = " + a.eq.String() + ")"
+	case accessPoints:
+		items := make([]string, len(a.list))
+		for i, e := range a.list {
+			items[i] = e.String()
+		}
+		return "SEARCH " + t.name + " USING PRIMARY KEY (" + sql.QuoteIdent(t.cols[t.pk].name) + " IN (" + strings.Join(items, ", ") + "))"
 	case accessRange:
 		key := sql.QuoteIdent(t.cols[t.pk].name)
 		var parts []string

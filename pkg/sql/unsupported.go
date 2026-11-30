@@ -12,7 +12,7 @@ import "strings"
 // notYet names the pieces of SQL that a single word starts.
 var notYet = map[string]string{
 	"having": "HAVING", "union": "UNION", "intersect": "INTERSECT", "except": "EXCEPT",
-	"glob": "GLOB", "regexp": "REGEXP", "between": "BETWEEN",
+	"glob": "GLOB", "regexp": "REGEXP",
 	"returning": "RETURNING", "collate": "COLLATE", "default": "DEFAULT",
 	"check": "CHECK", "references": "REFERENCES", "unique": "UNIQUE",
 	"constraint": "CONSTRAINT",
@@ -31,8 +31,9 @@ var joinWords = map[string]bool{
 	"inner": true, "left": true, "right": true, "full": true, "cross": true, "natural": true,
 }
 
-// negatable are the operators that NOT can come before: NOT IN and NOT GLOB.
-var negatable = map[string]bool{"in": true, "glob": true, "regexp": true, "between": true}
+// negatable are the operators that NOT can come before: NOT GLOB and NOT
+// REGEXP.
+var negatable = map[string]bool{"glob": true, "regexp": true}
 
 // hint looks at the next token, where parsing has stopped. When the token
 // starts a piece of SQL that emberdb does not support, hint returns the token
@@ -55,6 +56,8 @@ func (p *parser) hint() (Token, string) {
 		}
 	case TokKeyword:
 		switch {
+		case t.Text == "SELECT" && prev.is(TokOp, "("):
+			return t, "subqueries are not supported yet"
 		case t.Text == "NOT" && next.Kind == TokIdent && negatable[next.Text]:
 			return t, "NOT " + strings.ToUpper(next.Text) + " is not supported yet"
 		case t.Text == "OR" && prev.is(TokKeyword, "INSERT") && next.Kind == TokIdent:
@@ -78,8 +81,6 @@ func (p *parser) hint() (Token, string) {
 			return t, "GROUP BY is not supported yet"
 		case w == "join" || joinWords[w] && (next.is(TokIdent, "join") || next.is(TokIdent, "outer") && p.at(2).is(TokIdent, "join")):
 			return t, "joins are not supported yet"
-		case w == "in" && next.is(TokOp, "("):
-			return t, "IN is not supported yet"
 		case w == "on" && next.is(TokIdent, "conflict"):
 			return t, "ON CONFLICT is not supported yet"
 		case w == "autoincrement":

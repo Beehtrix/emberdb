@@ -113,8 +113,85 @@ func eval(e sql.Expr, en *env) (interface{}, error) {
 		return evalUnary(e, en)
 	case *sql.Binary:
 		return evalBinary(e, en)
+	case *sql.In:
+		return evalIn(e, en)
+	case *sql.Between:
+		return evalBetween(e, en)
 	}
 	return nil, fmt.Errorf("emberdb: cannot evaluate %T", e)
+}
+
+// evalIn does x IN (a, b, ...) as x = a OR x = b OR ..., with x evaluated
+// once: the first element that equals x decides, and if none does, a NULL
+// on either side of a comparison makes the result NULL.
+func evalIn(e *sql.In, en *env) (interface{}, error) {
+	x, err := eval(e.X, en)
+	if err != nil {
+		return nil, err
+	}
+	null := false
+	for _, item := range e.List {
+		v, err := eval(item, en)
+		if err != nil {
+			return nil, err
+		}
+		if x == nil || v == nil {
+			null = true
+			continue
+		}
+		c, err := compareValues(x, v)
+		if err != nil {
+			return nil, err
+		}
+		if c == 0 {
+			return boolValue(!e.Not), nil
+		}
+	}
+	if null {
+		return nil, nil
+	}
+	return boolValue(e.Not), nil
+}
+
+// evalBetween does x BETWEEN lo AND hi as x >= lo AND x <= hi, with x
+// evaluated once. As with AND, a false lower test decides without the upper
+// bound being evaluated.
+func evalBetween(e *sql.Between, en *env) (interface{}, error) {
+	x, err := eval(e.X, en)
+	if err != nil {
+		return nil, err
+	}
+	// test compares x with a bound and reports whether the comparison holds,
+	// or that it is NULL.
+	test := func(bound sql.Expr, holds func(int) bool) (ok, null bool, err error) {
+		b, err := eval(bound, en)
+		if err != nil {
+			return false, false, err
+		}
+		if x == nil || b == nil {
+			return false, true, nil
+		}
+		c, err := compareValues(x, b)
+		return err == nil && holds(c), false, err
+	}
+	lo, loNull, err := test(e.Lo, func(c int) bool { return c >= 0 })
+	if err != nil {
+		return nil, err
+	}
+	if !lo && !loNull {
+		return boolValue(e.Not), nil
+	}
+	hi, hiNull, err := test(e.Hi, func(c int) bool { return c <= 0 })
+	if err != nil {
+		return nil, err
+	}
+	if !hi && !hiNull {
+		return boolValue(e.Not), nil
+	}
+	if loNull || hiNull {
+		return nil, nil
+	}
+	return boolValue(!e.Not), nil
 }
 
 func evalUnary(e *sql.Unary, en *env) (interface{}, error) {

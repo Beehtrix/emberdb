@@ -562,6 +562,54 @@ func (p *parser) peekBinary() (binaryOp, int) {
 	return binaryOp{}, 0
 }
 
+// peekSetTest recognizes contextual [NOT] IN and [NOT] BETWEEN, which, like
+// LIKE, stay ordinary names everywhere else. It returns the word and how
+// many tokens the operator takes.
+func (p *parser) peekSetTest() (word string, not bool, width int) {
+	i := 0
+	if p.isKeyword("NOT") {
+		not, i = true, 1
+	}
+	if t := p.at(i); t.is(TokIdent, "in") || t.is(TokIdent, "between") {
+		return t.Text, not, i + 1
+	}
+	return "", false, 0
+}
+
+// comparisonNext reports whether the next tokens start an operator of the
+// comparison level, which may not follow another one.
+func (p *parser) comparisonNext() bool {
+	if b, width := p.peekBinary(); width != 0 && b.prec == precCompare {
+		return true
+	}
+	_, _, width := p.peekSetTest()
+	return width != 0
+}
+
+// inList parses the parenthesized list after IN: one expression or more.
+func (p *parser) inList() ([]Expr, int, error) {
+	if err := p.expectOp("("); err != nil {
+		return nil, 0, err
+	}
+	var list []Expr
+	height := 0
+	for {
+		e, h, err := p.exprAbove(precOr)
+		if err != nil {
+			return nil, 0, err
+		}
+		list = append(list, e)
+		height = max(height, h)
+		if !p.acceptOp(",") {
+			break
+		}
+	}
+	if err := p.expectOp(")"); err != nil {
+		return nil, 0, err
+	}
+	return list, height, nil
+}
+
 func (p *parser) expr() (Expr, error) {
 	e, _, err := p.exprAbove(precOr)
 	return e, err
@@ -615,6 +663,35 @@ func (p *parser) exprAbove(min int) (Expr, int, error) {
 			left, height = &IsNull{X: left, Not: not}, height+1
 			continue
 		}
+		if word, not, width := p.peekSetTest(); width != 0 && precCompare >= min {
+			p.pos += width
+			if word == "in" {
+				list, lh, err := p.inList()
+				if err != nil {
+					return nil, 0, err
+				}
+				left, height = &In{X: left, List: list, Not: not}, max(height, lh)+1
+			} else {
+				// The bounds bind more tightly than comparisons, so the AND
+				// that follows the upper bound is an ordinary AND again.
+				lo, loh, err := p.exprAbove(precCompare + 1)
+				if err != nil {
+					return nil, 0, err
+				}
+				if err := p.expectKeyword("AND"); err != nil {
+					return nil, 0, err
+				}
+				hi, hih, err := p.exprAbove(precCompare + 1)
+				if err != nil {
+					return nil, 0, err
+				}
+				left, height = &Between{X: left, Lo: lo, Hi: hi, Not: not}, max(height, loh, hih)+1
+			}
+			if p.comparisonNext() {
+				return nil, 0, p.errorAt(p.peek(), "comparison operators cannot be chained")
+			}
+			continue
+		}
 		b, width := p.peekBinary()
 		if width == 0 || b.prec < min {
 			return left, height, nil
@@ -630,7 +707,7 @@ func (p *parser) exprAbove(min int) (Expr, int, error) {
 		left, height = &Binary{Op: b.op, L: left, R: right}, height+1
 		// a < b < c reads like a range test but would compare a boolean
 		// with c, so comparisons do not chain.
-		if next, width := p.peekBinary(); width != 0 && b.prec == precCompare && next.prec == precCompare {
+		if b.prec == precCompare && p.comparisonNext() {
 			return nil, 0, p.errorAt(p.peek(), "comparison operators cannot be chained")
 		}
 	}

@@ -178,9 +178,8 @@ func TestParseUnsupported(t *testing.T) {
 		{"SELECT * FROM users AS u", "line 1, column 21: table aliases are not supported yet"},
 		{"SELECT * FROM users u JOIN orders o ON u.id = o.user_id", "line 1, column 23: joins are not supported yet"},
 		{"SELECT a FROM t UNION SELECT b FROM u", "line 1, column 17: UNION is not supported yet"},
-		{"SELECT * FROM t WHERE id IN (1, 2)", "line 1, column 26: IN is not supported yet"},
-		{"SELECT * FROM t WHERE id NOT IN (1, 2)", "line 1, column 26: NOT IN is not supported yet"},
-		{"SELECT * FROM t WHERE a BETWEEN 1 AND 2", "line 1, column 25: BETWEEN is not supported yet"},
+		{"SELECT * FROM t WHERE id IN (SELECT id FROM u)", "line 1, column 30: subqueries are not supported yet"},
+		{"SELECT (SELECT 1)", "line 1, column 9: subqueries are not supported yet"},
 		{"SELECT u.name FROM u", "line 1, column 8: qualified names such as u.name are not supported yet"},
 		{"SELECT 1.5", "line 1, column 8: decimal numbers are not supported, only integers"},
 		{"SELECT .5", "line 1, column 8: decimal numbers are not supported, only integers"},
@@ -290,6 +289,43 @@ func TestQuotedWordsStayNames(t *testing.T) {
 		{`SELECT "distinct" a FROM t`, "line 1, column 19: expected end of statement, found a"},
 	}
 	for _, c := range cases {
+		if got := parseError(c.in); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.in, got, c.want)
+		}
+	}
+}
+
+func TestParseInBetween(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"SELECT a IN (1, 2, 3)", "SELECT (a IN (1, 2, 3))"},
+		{"SELECT a NOT IN (?)", "SELECT (a NOT IN (?))"},
+		{"SELECT a IN (1) AND b", "SELECT ((a IN (1)) AND b)"},
+		{"SELECT a IN (b = 1, NOT c)", "SELECT (a IN ((b = 1), (NOT c)))"},
+		{"SELECT a BETWEEN 1 AND 2 AND b = 3", "SELECT ((a BETWEEN 1 AND 2) AND (b = 3))"},
+		{"SELECT a NOT BETWEEN 1 + 1 AND 2 * 3", "SELECT (a NOT BETWEEN (1 + 1) AND (2 * 3))"},
+		{"SELECT NOT a BETWEEN 1 AND 2", "SELECT (NOT (a BETWEEN 1 AND 2))"},
+		{"SELECT a IN (1, 2) IS NULL", "SELECT ((a IN (1, 2)) IS NULL)"},
+		{"SELECT a || 'x' IN ('ax', b)", "SELECT ((a || 'x') IN ('ax', b))"},
+		{"SELECT in FROM t WHERE in IN (in)", "SELECT in FROM t WHERE (in IN (in))"},
+		{"SELECT between FROM t WHERE between BETWEEN between AND 2", "SELECT between FROM t WHERE (between BETWEEN between AND 2)"},
+	} {
+		if got := mustParse(t, c.in); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.in, got, c.want)
+		}
+	}
+	for _, c := range []struct{ in, want string }{
+		{"SELECT a IN 1", "line 1, column 13: expected (, found 1"},
+		{"SELECT a IN ()", "line 1, column 14: expected an expression, found )"},
+		{"SELECT a IN (1,)", "line 1, column 16: expected an expression, found )"},
+		{"SELECT a NOT IN 1", "line 1, column 17: expected (, found 1"},
+		{"SELECT a BETWEEN 1", "line 1, column 19: expected AND, found end of input"},
+		{"SELECT a BETWEEN 1 OR 2", "line 1, column 20: expected AND, found keyword OR"},
+		{"SELECT a = 1 IN (1)", "line 1, column 14: comparison operators cannot be chained"},
+		{"SELECT a IN (1) = 1", "line 1, column 17: comparison operators cannot be chained"},
+		{"SELECT a BETWEEN 1 AND 2 BETWEEN 3 AND 4", "line 1, column 26: comparison operators cannot be chained"},
+		{"SELECT a LIKE 'x' NOT IN (1)", "line 1, column 19: comparison operators cannot be chained"},
+		{"SELECT a \"in\" (1)", "line 1, column 10: expected end of statement, found in"},
+	} {
 		if got := parseError(c.in); got != c.want {
 			t.Errorf("%s\n got  %s\n want %s", c.in, got, c.want)
 		}

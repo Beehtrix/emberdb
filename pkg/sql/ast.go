@@ -152,6 +152,19 @@ type IsNull struct {
 	Not bool
 }
 
+// In is x IN (a, b, ...), or x NOT IN (...) when Not is set.
+type In struct {
+	X    Expr
+	List []Expr
+	Not  bool
+}
+
+// Between is x BETWEEN lo AND hi, or x NOT BETWEEN lo AND hi when Not is set.
+type Between struct {
+	X, Lo, Hi Expr
+	Not       bool
+}
+
 // Op is an operator.
 type Op int
 
@@ -205,6 +218,8 @@ func (*Param) expr()     {}
 func (*Unary) expr()     {}
 func (*Binary) expr()    {}
 func (*IsNull) expr()    {}
+func (*In) expr()        {}
+func (*Between) expr()   {}
 
 func (s *CreateTable) String() string {
 	cols := make([]string, len(s.Columns))
@@ -340,6 +355,26 @@ func (e *IsNull) String() string {
 		return "(" + e.X.String() + " IS NOT NULL)"
 	}
 	return "(" + e.X.String() + " IS NULL)"
+}
+
+func (e *In) String() string {
+	items := make([]string, len(e.List))
+	for i, x := range e.List {
+		items[i] = x.String()
+	}
+	op := " IN ("
+	if e.Not {
+		op = " NOT IN ("
+	}
+	return "(" + e.X.String() + op + strings.Join(items, ", ") + "))"
+}
+
+func (e *Between) String() string {
+	op := " BETWEEN "
+	if e.Not {
+		op = " NOT BETWEEN "
+	}
+	return "(" + e.X.String() + op + e.Lo.String() + " AND " + e.Hi.String() + ")"
 }
 
 func joinExprs(es []Expr) string {

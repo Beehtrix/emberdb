@@ -36,6 +36,15 @@ func TestExplain(t *testing.T) {
 		{"SELECT 1", "CONSTANT ROW"},
 		{"UPDATE users SET age = 1 WHERE id = 2", "SEARCH users USING PRIMARY KEY (id = 2)"},
 		{"DELETE FROM users WHERE id < 3", "SEARCH users USING PRIMARY KEY (id < 3)"},
+		{"SELECT * FROM users WHERE id BETWEEN 2 AND ?", "SEARCH users USING PRIMARY KEY (id >= 2 AND id <= ?)"},
+		{"SELECT * FROM users WHERE id IN (3, 1)", "SEARCH users USING PRIMARY KEY (id IN (3, 1))"},
+		{"SELECT * FROM users WHERE id IN (1, 2) AND id > 1", "SEARCH users USING PRIMARY KEY (id IN (1, 2))"},
+		{"SELECT * FROM users WHERE id IN (2) AND id = 1", "SEARCH users USING PRIMARY KEY (id = 1)"},
+		{"SELECT * FROM users WHERE id NOT IN (1)", "SCAN users"},
+		{"SELECT * FROM users WHERE id NOT BETWEEN 1 AND 2", "SCAN users"},
+		{"SELECT * FROM users WHERE id IN (1, age)", "SCAN users"},
+		{"SELECT * FROM users WHERE age BETWEEN 1 AND 2", "SCAN users"},
+		{"UPDATE users SET age = 1 WHERE id IN (2)", "SEARCH users USING PRIMARY KEY (id IN (2))"},
 	} {
 		if got := explain(t, d, c.q); got != c.want {
 			t.Errorf("EXPLAIN %s\n got  %s\n want %s", c.q, got, c.want)
@@ -75,8 +84,18 @@ func TestPlansMatchScan(t *testing.T) {
 				terms = append(terms, fmt.Sprintf("%d %s %%[1]s", n, ops[rng.Intn(len(ops))]))
 			}
 		}
-		if rng.Intn(4) == 0 {
+		switch rng.Intn(6) {
+		case 0:
 			terms = append(terms, fmt.Sprintf("v = %d", rng.Intn(7)))
+		case 1:
+			lo := rng.Intn(500) - 75
+			terms = append(terms, fmt.Sprintf("%%[1]s BETWEEN %d AND %d", lo, lo+rng.Intn(100)-10))
+		case 2:
+			var items []string
+			for k := 0; k < 1+rng.Intn(5); k++ {
+				items = append(items, fmt.Sprint(rng.Intn(500)-75))
+			}
+			terms = append(terms, fmt.Sprintf("%%[1]s IN (%s)", strings.Join(items, ", ")))
 		}
 		cond := strings.Join(terms, " AND ")
 		planned := "SELECT id, v FROM t WHERE " + fmt.Sprintf(cond, "id")
@@ -92,6 +111,13 @@ func TestPlansMatchScan(t *testing.T) {
 		t.Fatalf("only %d of 500 queries used the primary key", searches)
 	}
 	// The same with parameters, including a NULL bound, which matches nothing.
+	for _, args := range [][]interface{}{{int64(8), nil, int64(4)}, {int64(4), int64(4), int64(-1)}, {nil, nil, nil}} {
+		got := query(t, d, "SELECT id FROM t WHERE id IN (?, ?, ?)", args...)
+		want := query(t, d, "SELECT id FROM t WHERE (id + 0) IN (?, ?, ?)", args...)
+		if got != want {
+			t.Fatalf("IN with %v: planned %s, scanned %s", args, got, want)
+		}
+	}
 	for _, args := range [][]interface{}{{int64(10), int64(20)}, {int64(-5), nil}, {nil, int64(3)}} {
 		got := query(t, d, "SELECT id FROM t WHERE id >= ? AND id < ?", args...)
 		want := query(t, d, "SELECT id FROM t WHERE (id + 0) >= ? AND (id + 0) < ?", args...)
@@ -104,8 +130,14 @@ func TestPlansMatchScan(t *testing.T) {
 func TestPlanKeepsTypeErrors(t *testing.T) {
 	d, _ := openSQL(t)
 	setupUsers(t, d)
-	if got := execErr(d, "SELECT * FROM users WHERE id = 'x'"); got != "cannot compare INTEGER with TEXT" {
-		t.Fatalf("error = %s", got)
+	for _, q := range []string{
+		"SELECT * FROM users WHERE id = 'x'",
+		"SELECT * FROM users WHERE id IN (1, 'x')",
+		"SELECT * FROM users WHERE id BETWEEN 'a' AND 'b'",
+	} {
+		if got := execErr(d, q); got != "cannot compare INTEGER with TEXT" {
+			t.Fatalf("%s: error = %s", q, got)
+		}
 	}
 }
 
@@ -121,5 +153,11 @@ func TestTextKeyRange(t *testing.T) {
 	}
 	if got := query(t, d, "SELECT n FROM tags WHERE name = ?", "c"); got != "3" {
 		t.Fatalf("got %s", got)
+	}
+	if got := query(t, d, "SELECT name FROM tags WHERE name IN ('c', 'a', 'zz', 'a')"); got != "a, c" {
+		t.Fatalf("IN on a text key: %s", got)
+	}
+	if got := query(t, d, "SELECT name FROM tags WHERE name BETWEEN 'b' AND 'c'"); got != "b, c" {
+		t.Fatalf("BETWEEN on a text key: %s", got)
 	}
 }

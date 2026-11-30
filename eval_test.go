@@ -1,6 +1,9 @@
 package emberdb
 
 import (
+	"fmt"
+	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/retgere5/emberdb/pkg/sql"
@@ -157,5 +160,83 @@ func TestTruth(t *testing.T) {
 	}
 	if _, err := truth("x"); err == nil {
 		t.Fatal("TEXT was accepted as a condition")
+	}
+}
+
+func TestEvalInBetween(t *testing.T) {
+	checkEval(t, map[string]interface{}{
+		"1 IN (1, 2)":              int64(1),
+		"3 IN (1, 2)":              int64(0),
+		"1 NOT IN (1, 2)":          int64(0),
+		"3 NOT IN (1, 2)":          int64(1),
+		"'b' IN ('a', 'b')":        int64(1),
+		"1 IN (2, NULL)":           nil,
+		"1 NOT IN (2, NULL)":       nil,
+		"1 IN (NULL, 1)":           int64(1),
+		"1 NOT IN (NULL, 1)":       int64(0),
+		"NULL IN (1, 2)":           nil,
+		"NULL NOT IN (1)":          nil,
+		"1 IN (1, 1 / 0)":          int64(1), // the first match decides
+		"2 BETWEEN 1 AND 3":        int64(1),
+		"1 BETWEEN 1 AND 1":        int64(1),
+		"0 BETWEEN 1 AND 3":        int64(0),
+		"2 NOT BETWEEN 1 AND 3":    int64(0),
+		"4 NOT BETWEEN 1 AND 3":    int64(1),
+		"'b' BETWEEN 'a' AND 'c'":  int64(1),
+		"NULL BETWEEN 1 AND 3":     nil,
+		"2 BETWEEN NULL AND 3":     nil,
+		"2 BETWEEN 1 AND NULL":     nil,
+		"5 BETWEEN NULL AND 3":     int64(0), // above the upper bound, whatever the lower one is
+		"0 BETWEEN 1 AND NULL":     int64(0), // below the lower bound
+		"5 NOT BETWEEN NULL AND 3": int64(1),
+		"2 NOT BETWEEN NULL AND 3": nil,
+		"0 BETWEEN 1 AND 1 / 0":    int64(0), // the lower bound decides first
+		"3 BETWEEN 1 AND 2 + 1":    int64(1),
+	}, &env{})
+	for expr, want := range map[string]string{
+		"1 IN ('a')":          "cannot compare INTEGER with TEXT",
+		"'a' BETWEEN 1 AND 2": "cannot compare TEXT with INTEGER",
+		"1 BETWEEN 0 AND 'z'": "cannot compare INTEGER with TEXT",
+		"1 IN (1 / 0)":        "division by zero",
+	} {
+		if _, err := evalSQL(t, expr, &env{}); err == nil || err.Error() != want {
+			t.Errorf("%s: got %v, want %q", expr, err, want)
+		}
+	}
+}
+
+// TestInBetweenMatchExpansion checks IN and BETWEEN against what they stand
+// for, x = a OR x = b ... and x >= lo AND x <= hi, on random values of both
+// types and NULL: the same result, or the same error.
+func TestInBetweenMatchExpansion(t *testing.T) {
+	values := []string{"NULL", "-1", "0", "1", "2", "'a'", "'b'"}
+	rng := rand.New(rand.NewSource(5))
+	pick := func() string { return values[rng.Intn(len(values))] }
+	outcome := func(expr string) string {
+		v, err := evalSQL(t, expr, &env{})
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		return fmt.Sprintf("%#v", v)
+	}
+	for i := 0; i < 20000; i++ {
+		x := pick()
+		var in, or []string
+		for j := 0; j < 1+rng.Intn(4); j++ {
+			v := pick()
+			in = append(in, v)
+			or = append(or, x+" = "+v)
+		}
+		lo, hi := pick(), pick()
+		for _, c := range [][2]string{
+			{x + " IN (" + strings.Join(in, ", ") + ")", strings.Join(or, " OR ")},
+			{x + " NOT IN (" + strings.Join(in, ", ") + ")", "NOT (" + strings.Join(or, " OR ") + ")"},
+			{x + " BETWEEN " + lo + " AND " + hi, x + " >= " + lo + " AND " + x + " <= " + hi},
+			{x + " NOT BETWEEN " + lo + " AND " + hi, "NOT (" + x + " >= " + lo + " AND " + x + " <= " + hi + ")"},
+		} {
+			if got, want := outcome(c[0]), outcome(c[1]); got != want {
+				t.Fatalf("%s gives %s, but %s gives %s", c[0], got, c[1], want)
+			}
+		}
 	}
 }

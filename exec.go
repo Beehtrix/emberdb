@@ -357,20 +357,52 @@ func (x *executor) rows(t *table, where sql.Expr, fn func(key []byte, row []inte
 		if !ok {
 			break // the type error comes from the WHERE clause in the scan
 		}
-		key := rowKey(t.id, v)
-		b, found, err := x.tx.Get(key)
-		if err != nil || !found {
-			return err
-		}
-		row, err := decodeRow(b)
-		if err == nil && len(row) != len(t.cols) {
-			err = errBadRow
-		}
-		if err != nil {
+		key, row, err := x.lookup(t, v)
+		if err != nil || row == nil {
 			return err
 		}
 		_, err = keep(key, row)
 		return err
+	case accessPoints:
+		var keys []interface{}
+		for _, e := range a.list {
+			v, err := eval(e, constant)
+			if err != nil {
+				return err
+			}
+			ok, none := keyValue(t, v)
+			if none {
+				continue // NULL matches no row
+			}
+			if !ok {
+				return x.scan(t, tablePrefix(t.id), keep) // the WHERE clause reports the type error
+			}
+			keys = append(keys, v)
+		}
+		// Look each key up once, in key order, so that the rows come out in
+		// primary key order as from every other access path.
+		sort.Slice(keys, func(i, j int) bool {
+			c, _ := compareValues(keys[i], keys[j])
+			return c < 0
+		})
+		for i, v := range keys {
+			if i > 0 {
+				if c, _ := compareValues(keys[i-1], v); c == 0 {
+					continue
+				}
+			}
+			key, row, err := x.lookup(t, v)
+			if err != nil {
+				return err
+			}
+			if row == nil {
+				continue
+			}
+			if more, err := keep(key, row); err != nil || !more {
+				return err
+			}
+		}
+		return nil
 	case accessRange:
 		var lo, hi interface{}
 		for _, b := range []struct {
@@ -413,6 +445,24 @@ func (x *executor) rows(t *table, where sql.Expr, fn func(key []byte, row []inte
 		})
 	}
 	return x.scan(t, tablePrefix(t.id), keep)
+}
+
+// lookup reads the row of t whose primary key is v. The row is nil when
+// there is none.
+func (x *executor) lookup(t *table, v interface{}) ([]byte, []interface{}, error) {
+	key := rowKey(t.id, v)
+	b, found, err := x.tx.Get(key)
+	if err != nil || !found {
+		return nil, nil, err
+	}
+	row, err := decodeRow(b)
+	if err == nil && len(row) != len(t.cols) {
+		err = errBadRow
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return key, row, nil
 }
 
 func (x *executor) selectRows(s *sql.Select) (*Result, error) {
