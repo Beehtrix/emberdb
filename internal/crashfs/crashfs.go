@@ -79,6 +79,7 @@ type file struct {
 	entryDurable bool   // the directory entry survives a power loss
 	current      []byte // what reads see now
 	pending      []change
+	locker       *handle // the handle that holds the lock, if any
 }
 
 // change is a write or truncate made since the last sync.
@@ -324,4 +325,23 @@ func (h *handle) Size() (int64, error) {
 	return int64(len(h.f.current)), nil
 }
 
-func (h *handle) Close() error { return nil }
+// Lock takes the file's lock for this handle. It is not an operation: it is
+// never the crash point and Ops does not count it.
+func (h *handle) Lock() error {
+	if h.fs.crashed {
+		return ErrCrashed
+	}
+	if h.f.locker != nil && h.f.locker != h {
+		return vfs.ErrLocked
+	}
+	h.f.locker = h
+	return nil
+}
+
+// Close releases the handle's lock, if it holds it.
+func (h *handle) Close() error {
+	if h.f.locker == h {
+		h.f.locker = nil
+	}
+	return nil
+}
