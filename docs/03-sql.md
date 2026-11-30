@@ -35,7 +35,8 @@ only words the parser looks for in that one place, so a table can still be
 called `if`.
 
 Two types, INTEGER and TEXT. Expressions have the usual arithmetic, `||` to
-join strings, comparisons, LIKE and NOT LIKE, AND, OR, NOT, IS NULL, and `?`
+join strings, comparisons, LIKE, IN and BETWEEN (each with NOT), AND, OR,
+NOT, IS NULL, and `?`
 placeholders for values that are bound when the statement runs. There are no
 joins, subqueries or aggregate functions. Each of those would be a project of
 its own, and none of them changes how parsing works.
@@ -130,6 +131,8 @@ level  operators                example
 4      IS NULL, IS NOT NULL     a IS NULL
 5      = != <> < <= > >=        a = b
        LIKE, NOT LIKE           a LIKE 'b%'
+       IN, NOT IN               a IN (1, 2)
+       BETWEEN, NOT BETWEEN     a BETWEEN 1 AND 9
 6      + -                      a + b
 7      * / %                    a * b
 8      ||                       a || b
@@ -193,6 +196,15 @@ sensitive, as in PostgreSQL: `%` matches zero or more characters and `_`
 matches one Unicode code point. There is no `ESCAPE` clause. Both operands
 must be TEXT, and a NULL operand yields NULL.
 
+`IN` and `BETWEEN` are comparisons too, and `BETWEEN` holds the one AND in
+the language that is not the logical operator. In `x BETWEEN 1 AND 2 AND
+y = 3`, the first AND belongs to BETWEEN and the second joins two
+conditions. The parser gets that by reading each bound one level above the
+comparisons: the lower bound stops at the AND, which BETWEEN then takes for
+itself, and the upper bound stops at the next AND, which is left to the
+level that handles AND. A bound can still be `a + 1` but not `a = 1`, unless
+it is in parentheses.
+
 ## Error messages
 
 Every error carries the position of the token that caused it, and names what
@@ -232,9 +244,10 @@ replace the message of an error the parser reports anyway, so they cannot
 change which statements it accepts. Words like GROUP and LEFT are not
 keywords, so a column can still have that name, and the tests check both
 sides: every hint has a case with its exact message, and statements that use
-those words as names must still parse. LIKE is not a keyword either. The
-parser reads it as an operator only where an operator can stand, and never
-when it is written in double quotes, so `"like"` is always a name.
+those words as names must still parse. LIKE, IN and BETWEEN are not keywords
+either. The parser reads them as operators only where an operator can
+stand, and never when they are written in double quotes, so `"like"` is
+always a name.
 
 ## Printing the tree back
 

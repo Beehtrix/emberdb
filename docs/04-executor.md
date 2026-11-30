@@ -118,11 +118,14 @@ stored in primary key order, so when the WHERE clause pins down the key, most
 of that reading is wasted.
 
 The planner looks at the terms joined by AND at the top of the clause, and
-picks one of three access paths:
+picks one of four access paths:
 
 - `id = 5`: a point lookup, one read of the tree;
-- `id >= 10 AND id < 20`: a range scan that starts at the first key that can
-  match and stops at the first key past the upper bound;
+- `id IN (7, 3, 7)`: a point lookup for each key, in key order and once
+  each, so the rows still come out sorted by the key;
+- `id >= 10 AND id < 20`, or `id BETWEEN 10 AND 19`: a range scan that
+  starts at the first key that can match and stops at the first key past the
+  upper bound;
 - anything else: a scan of the whole table.
 
 It only uses comparisons of the key column itself with a constant, which here

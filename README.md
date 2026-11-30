@@ -84,8 +84,11 @@ Each layer comes with an article that walks through its code:
   SQL way, and an `INTEGER PRIMARY KEY` that numbers itself when left out
 - `||` joins TEXT values, and `LIKE` and `NOT LIKE` match them against a
   pattern, case-sensitively
+- `IN (...)` and `BETWEEN ... AND ...`, and their `NOT` forms, with SQL's NULL
+  rules
 - `?` placeholders for values, so user input never has to be pasted into SQL
-- Lookups and range scans on the primary key; other conditions scan the table
+- Lookups and range scans on the primary key, including `IN` and `BETWEEN`;
+  other conditions scan the table
 - Crash safety: a write-ahead log of full page images, recovery on open,
   checkpoints, and a free list that reuses the pages deletes give back
 - An interactive shell with `.tables` and `.schema`
