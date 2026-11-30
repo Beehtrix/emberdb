@@ -72,8 +72,9 @@ Each layer comes with an article that walks through its code:
 
 ## What works today
 
-- `CREATE TABLE`, `DROP TABLE`, `INSERT` (several rows at once), `SELECT` with
-  `WHERE`, `ORDER BY`, `LIMIT` and `OFFSET`, `UPDATE`, `DELETE`, `EXPLAIN`
+- `CREATE TABLE [IF NOT EXISTS]`, `DROP TABLE [IF EXISTS]`, `INSERT` (several
+  rows at once), `SELECT` with `WHERE`, `ORDER BY`, `LIMIT` and `OFFSET`,
+  `UPDATE`, `DELETE`, `EXPLAIN`
 - `BEGIN`, `COMMIT` and `ROLLBACK` on a `Conn`; outside a transaction every
   statement commits on its own
 - Snapshot reads: a read sees the database as the last commit before it began

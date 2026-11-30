@@ -26,9 +26,13 @@ INSERT INTO users (id, name) VALUES (1, 'ada'), (2, 'grace')
 SELECT id, name AS who FROM users WHERE id > ? ORDER BY name DESC LIMIT 10
 UPDATE users SET name = 'Ada' WHERE id = 1
 DELETE FROM users WHERE name IS NULL
-DROP TABLE users
+DROP TABLE IF EXISTS users
 BEGIN; COMMIT; ROLLBACK
 ```
+
+`CREATE TABLE` also takes `IF NOT EXISTS`. IF and EXISTS are not keywords,
+only words the parser looks for in that one place, so a table can still be
+called `if`.
 
 Two types, INTEGER and TEXT. Expressions have the usual arithmetic, `||` to
 join strings, comparisons, LIKE and NOT LIKE, AND, OR, NOT, IS NULL, and `?`
