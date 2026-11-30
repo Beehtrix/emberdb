@@ -9,7 +9,7 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +22,7 @@ jobs:
         if: runner.os == 'Linux'
         run: go test ./... -race -count=1
       - name: Test
-        if: runner.os == 'Windows'
+        if: runner.os != 'Linux'
         run: go test ./... -count=1
       - name: Crash demo
         run: go run ./cmd/crashdemo -rounds 3
