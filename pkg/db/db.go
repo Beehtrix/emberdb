@@ -8,7 +8,8 @@
 // not fully reached the database file are written there again.
 //
 // A DB is meant for one goroutine, and only one transaction can be open at a
-// time. Only one process may have a database open.
+// time. Open locks the database file, so only one DB, in one process, can have
+// it open.
 package db
 
 import (
@@ -36,6 +37,7 @@ var (
 	ErrFailed      = errors.New("emberdb: database failed after an I/O error; close and reopen it")
 	ErrClosed      = errors.New("emberdb: database is closed")
 	ErrWALMismatch = errors.New("emberdb: write-ahead log does not belong to this database file")
+	ErrLocked      = errors.New("emberdb: database is locked: it is already open, in this process or another")
 )
 
 // Options configures Open. The zero value gives the defaults.
@@ -67,7 +69,9 @@ type DB struct {
 }
 
 // Open opens the database at path, creating it if it does not exist. The log
-// lives next to it at path + ".wal".
+// lives next to it at path + ".wal". Open locks the database file until Close:
+// while one DB has it open, another Open of it, from this process or another,
+// fails with ErrLocked.
 func Open(path string, opts *Options) (*DB, error) {
 	var o Options
 	if opts != nil {
@@ -84,6 +88,16 @@ func Open(path string, opts *Options) (*DB, error) {
 	}
 	dbf, createdDB, err := o.fs.OpenFile(path)
 	if err != nil {
+		return nil, err
+	}
+	// Lock before anything reads or writes the files. Two DBs on the same
+	// files would overwrite each other's pages and lose commits without an
+	// error.
+	if err := dbf.Lock(); err != nil {
+		dbf.Close()
+		if errors.Is(err, vfs.ErrLocked) {
+			return nil, ErrLocked
+		}
 		return nil, err
 	}
 	walf, createdWAL, err := o.fs.OpenFile(path + ".wal")
@@ -345,8 +359,8 @@ func (d *DB) checkpoint() error {
 	return d.log.Reset(d.pageSize, false)
 }
 
-// Close rolls back an open transaction, checkpoints, and closes the files.
-// After a failure it only closes the files.
+// Close rolls back an open transaction, checkpoints, and closes the files,
+// which releases the lock. After a failure it only closes the files.
 func (d *DB) Close() error {
 	if d.closed {
 		return ErrClosed

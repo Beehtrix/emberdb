@@ -1,9 +1,11 @@
 package emberdb
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -422,5 +424,25 @@ func TestParameterCountMessage(t *testing.T) {
 	d, _ := openSQL(t)
 	if got := execErr(d, "SELECT ?"); got != "statement needs 1 parameter, got 0" {
 		t.Fatalf("got %s", got)
+	}
+}
+
+func TestOpenTwiceIsLocked(t *testing.T) {
+	switch runtime.GOOS {
+	case "darwin", "dragonfly", "freebsd", "linux", "netbsd", "openbsd", "windows":
+	default:
+		t.Skipf("Open takes no lock on %s", runtime.GOOS)
+	}
+	path := filepath.Join(t.TempDir(), "test.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if d2, err := Open(path); !errors.Is(err, ErrLocked) {
+		if err == nil {
+			d2.Close()
+		}
+		t.Fatalf("second Open = %v, want ErrLocked", err)
 	}
 }
