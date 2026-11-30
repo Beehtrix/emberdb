@@ -75,6 +75,8 @@ Each layer comes with an article that walks through its code:
 - `CREATE TABLE [IF NOT EXISTS]`, `DROP TABLE [IF EXISTS]`, `INSERT` (several
   rows at once), `SELECT` with `WHERE`, `ORDER BY`, `LIMIT` and `OFFSET`,
   `UPDATE`, `DELETE`, `EXPLAIN`
+- `count`, `sum`, `min` and `max`, with `GROUP BY` and `HAVING`, and the
+  functions `length`, `lower`, `upper`, `abs` and `coalesce`
 - `BEGIN`, `COMMIT` and `ROLLBACK` on a `Conn`; outside a transaction every
   statement commits on its own
 - Snapshot reads: a read sees the database as the last commit before it began
@@ -157,7 +159,7 @@ directly:
 ## Deliberately out of scope (for now)
 
 - No server; this is embedded, like SQLite
-- No secondary indexes, joins, subqueries or aggregate functions yet
+- No secondary indexes, joins or subqueries yet
 - No concurrent writers: write transactions take turns
 - The file never shrinks: freed pages are reused, not returned
 - A row can take up to a third of a page (about 1.3 KB by default)

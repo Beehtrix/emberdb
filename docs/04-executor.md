@@ -164,6 +164,33 @@ Sorting gets a small win from the same fact. Every access path delivers rows in
 key order, so `ORDER BY id` needs no sort at all, and with a LIMIT the scan
 can stop as soon as it has enough rows.
 
+## Groups and aggregates
+
+`SELECT kind, count(*), max(price) FROM items GROUP BY kind` reads its rows
+like any other SELECT, through the access path the planner chose, but
+instead of sending each row out, it puts it in a group. A group is keyed by
+the values of the GROUP BY expressions, encoded the way rows are, and keeps
+two things: its first row, and the state of every aggregate function in the
+query, which is a count and the sum, minimum or maximum so far. Once the
+scan is over, each group becomes one result row, HAVING drops the groups it
+rejects, and ORDER BY and LIMIT work on what is left. EXPLAIN shows the step
+as GROUP BY, or AGGREGATE when there is no GROUP BY.
+
+Evaluating a group's results on its first row sounds like a shortcut, and it
+is only right because of a check that runs first. Outside an aggregate
+function, a query may use a column only inside an expression that matches
+one of its GROUP BY expressions. Every row of a group agrees on those, so the
+first row gives the same answer as any other. `SELECT kind, price FROM items
+GROUP BY kind` is an error, where SQLite would quietly take the price of one
+of the rows.
+
+Without GROUP BY, all rows form one group, and that group exists even when
+there are no rows: `SELECT count(*) FROM items WHERE id > 100` says 0 instead
+of returning nothing. The rest follows SQL. COUNT(x) skips NULLs, SUM, MIN
+and MAX of no values are NULL, and a SUM that overflows is an error like
+every other overflow. There is no AVG, because emberdb has no fractional
+numbers; `sum(x) / count(x)` gives the whole part.
+
 ## Statements that fail cleanly
 
 When a statement fails, it should leave the database as it was. Outside an
@@ -199,9 +226,9 @@ one sitting, and the access paths still have names you can see in EXPLAIN.
 ## What it does not do yet
 
 There are no secondary indexes, so a query on any column other than the
-primary key scans the table. There are no joins, subqueries, GROUP BY or
-aggregate functions, and results are built in memory. Each of those is a good
-next step, and some are open issues for anyone who wants to try.
+primary key scans the table. There are no joins or subqueries, and results
+are built in memory. Each of those is a good next step, and some are open
+issues for anyone who wants to try.
 
 Next, though, was concurrency: this part serves one goroutine with one
 transaction at a time. [Part 5](05-concurrency.md) brings in snapshots, so

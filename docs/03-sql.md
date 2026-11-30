@@ -37,9 +37,10 @@ called `if`.
 Two types, INTEGER and TEXT. Expressions have the usual arithmetic, `||` to
 join strings, comparisons, LIKE, IN and BETWEEN (each with NOT), AND, OR,
 NOT, IS NULL, and `?`
-placeholders for values that are bound when the statement runs. There are no
-joins, subqueries or aggregate functions. Each of those would be a project of
-its own, and none of them changes how parsing works.
+placeholders for values that are bound when the statement runs. Function
+calls such as `count(*)` and `lower(name)`, GROUP BY and HAVING are there too.
+There are no joins or subqueries. Each would be a project of its own, and
+neither changes how parsing works.
 
 ## Cutting text into tokens
 
@@ -231,11 +232,11 @@ know, and when parsing stops at something emberdb does not have yet, the
 error says so instead of naming a token:
 
 ```
-SELECT COUNT(*) FROM users
-line 1, column 8: functions such as COUNT are not supported yet
+SELECT * FROM users u JOIN orders o ON u.id = o.user_id
+line 1, column 23: joins are not supported yet
 
-SELECT * FROM users WHERE id IN (1, 2)
-line 1, column 30: IN is not supported yet
+SELECT * FROM users WHERE id IN (SELECT user_id FROM orders)
+line 1, column 34: subqueries are not supported yet
 ```
 
 The lexer reads `.` even though the parser does not accept it: it can then
