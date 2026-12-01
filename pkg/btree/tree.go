@@ -557,12 +557,24 @@ func (t *Tree) storeMany(m map[pager.PageID]*node) error {
 	return nil
 }
 
-// Pages calls fn once for every page reachable from the root, root first.
-func (t *Tree) Pages(fn func(id pager.PageID) error) error {
-	return t.pages(t.rootID, fn)
+// errRevisited is the error for a page that is reachable by two paths from the
+// root: a cycle or a shared page, neither of which a valid tree has.
+func errRevisited(id pager.PageID) error {
+	return fmt.Errorf("page %d is reachable more than once from the root", id)
 }
 
-func (t *Tree) pages(id pager.PageID, fn func(id pager.PageID) error) error {
+// Pages calls fn once for every page reachable from the root, root first. In
+// a valid tree no page is reachable twice, so it returns an error when it
+// meets a page again, which a damaged file can cause with a cycle.
+func (t *Tree) Pages(fn func(id pager.PageID) error) error {
+	return t.pages(t.rootID, map[pager.PageID]bool{}, fn)
+}
+
+func (t *Tree) pages(id pager.PageID, seen map[pager.PageID]bool, fn func(id pager.PageID) error) error {
+	if seen[id] {
+		return errRevisited(id)
+	}
+	seen[id] = true
 	if err := fn(id); err != nil {
 		return err
 	}
@@ -574,7 +586,7 @@ func (t *Tree) pages(id pager.PageID, fn func(id pager.PageID) error) error {
 		return nil
 	}
 	for _, c := range n.children {
-		if err := t.pages(c, fn); err != nil {
+		if err := t.pages(c, seen, fn); err != nil {
 			return err
 		}
 	}
@@ -582,9 +594,10 @@ func (t *Tree) pages(id pager.PageID, fn func(id pager.PageID) error) error {
 }
 
 // Check verifies the tree's structure: key order and bounds in every node,
-// child counts, equal leaf depth, and a globally ordered leaf chain.
+// child counts, equal leaf depth, and a globally ordered leaf chain. A page
+// that can be reached twice from the root is an error.
 func (t *Tree) Check() error {
-	if _, err := t.checkNode(t.rootID, nil, nil, true); err != nil {
+	if _, err := t.checkNode(t.rootID, nil, nil, true, map[pager.PageID]bool{}); err != nil {
 		return err
 	}
 	// Is the leaf chain globally ordered?
@@ -606,8 +619,13 @@ func (t *Tree) Check() error {
 }
 
 // checkNode returns the depth of the subtree and validates ordering/bounds.
-// lo/hi are inherited bounds from ancestors (nil = unbounded).
-func (t *Tree) checkNode(id pager.PageID, lo, hi []byte, isRoot bool) (int, error) {
+// lo/hi are inherited bounds from ancestors (nil = unbounded). seen holds the
+// pages visited so far.
+func (t *Tree) checkNode(id pager.PageID, lo, hi []byte, isRoot bool, seen map[pager.PageID]bool) (int, error) {
+	if seen[id] {
+		return 0, errRevisited(id)
+	}
+	seen[id] = true
 	n, err := t.loadNode(id)
 	if err != nil {
 		return 0, err
@@ -640,7 +658,7 @@ func (t *Tree) checkNode(id pager.PageID, lo, hi []byte, isRoot bool) (int, erro
 		if i < len(n.keys) {
 			chi = n.keys[i]
 		}
-		d, err := t.checkNode(childID, clo, chi, false)
+		d, err := t.checkNode(childID, clo, chi, false, seen)
 		if err != nil {
 			return 0, err
 		}
