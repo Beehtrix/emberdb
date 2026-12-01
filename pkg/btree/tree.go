@@ -600,22 +600,43 @@ func (t *Tree) Check() error {
 	if _, err := t.checkNode(t.rootID, nil, nil, true, map[pager.PageID]bool{}); err != nil {
 		return err
 	}
-	// Is the leaf chain globally ordered?
-	var prev []byte
-	first := true
-	var chainErr error
-	if err := t.Scan(func(k, v []byte) bool {
-		if !first && bytes.Compare(prev, k) >= 0 {
-			chainErr = fmt.Errorf("leaf chain not ordered: %q >= %q", prev, k)
-			return false
-		}
-		prev = append([]byte(nil), k...)
-		first = false
-		return true
-	}); err != nil {
+	// Is the leaf chain globally ordered? checkNode has shown that the pointers
+	// to children lead to no cycle, so the leftmost leaf is safe to find. The
+	// chain has its own pointers, which can form a cycle of leaves.
+	id := t.rootID
+	n, err := t.loadNode(id)
+	if err != nil {
 		return err
 	}
-	return chainErr
+	for !n.isLeaf {
+		id = n.children[0]
+		if n, err = t.loadNode(id); err != nil {
+			return err
+		}
+	}
+	var prev []byte
+	first := true
+	leaves := map[pager.PageID]bool{}
+	for {
+		if leaves[id] {
+			return errRevisited(id)
+		}
+		leaves[id] = true
+		for _, k := range n.keys {
+			if !first && bytes.Compare(prev, k) >= 0 {
+				return fmt.Errorf("leaf chain not ordered: %q >= %q", prev, k)
+			}
+			prev = k
+			first = false
+		}
+		if n.nextLeaf == 0 {
+			return nil
+		}
+		id = n.nextLeaf
+		if n, err = t.loadNode(id); err != nil {
+			return err
+		}
+	}
 }
 
 // checkNode returns the depth of the subtree and validates ordering/bounds.

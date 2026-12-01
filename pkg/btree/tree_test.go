@@ -897,3 +897,45 @@ func TestCheckAndPagesRejectRevisitedPages(t *testing.T) {
 		})
 	}
 }
+
+// The leaf chain is a second set of pointers a damaged file can bend into a
+// cycle. Empty leaves are the dangerous case: a walk over them never calls
+// back with a key, so the key order check cannot stop it.
+func TestCheckRejectsLeafChainCycle(t *testing.T) {
+	leaf := func(next pager.PageID, keys ...string) *node {
+		n := &node{isLeaf: true, nextLeaf: next}
+		for _, k := range keys {
+			n.keys = append(n.keys, []byte(k))
+			n.values = append(n.values, []byte("v"))
+		}
+		return n
+	}
+	root := func(children ...pager.PageID) *node {
+		return &node{keys: [][]byte{[]byte("m")}, children: children}
+	}
+
+	cases := []struct {
+		name  string
+		nodes []*node
+	}{
+		{"empty root leaf links to itself", []*node{
+			leaf(1),
+		}},
+		{"two empty leaves link to each other", []*node{
+			root(2, 3),
+			leaf(3),
+			leaf(2),
+		}},
+		{"last leaf links back to the first", []*node{
+			root(2, 3),
+			leaf(3, "a"),
+			leaf(2, "n"),
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, g := brokenTree(t, tc.nodes...)
+			expectWalkError(t, "Check", g, tr.Check)
+		})
+	}
+}
